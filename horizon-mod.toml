@@ -70,3 +70,13 @@ bindings = [
   { name = "key", ty = "&str", value = "key" },
   { name = "value", ty = "&str", value = "value" },
 ]
+
+[[native.mixin]]
+id = "strike"
+kind = "HEAD"
+target = "horizon_client::game::native_mapping_presses::Game<'_>::mouse_mapping_click"
+helper = "src/mixins/strike.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "button", ty = "winit::event::MouseButton", value = "button" },
+]

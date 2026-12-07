@@ -51,6 +51,14 @@ struct FarPlayer {
     resting: Option<living_horizon::resting::Resting>,
     reported_riding: bool,
     guard: Option<Guard>,
+    strike: Option<Strike>,
+}
+
+#[derive(Clone)]
+struct Strike {
+    until: u64,
+    from: [f64; 3],
+    held_off: Option<horizon_items::items::ItemStack>,
 }
 
 #[derive(Clone)]
@@ -257,7 +265,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 let Some(resting) = &p.resting else { return false; };
                 let a = resting.anchor;
                 let c = p.motion.position;
-                !p.reported_riding && p.guard.is_none() && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
+                !p.reported_riding && p.guard.is_none() && p.strike.is_none() && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
                     && game.world.is_loaded_at(c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32)
             }));
         if state.survey_job.as_ref().is_some_and(|job|
@@ -1486,6 +1494,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 resting: None,
                 reported_riding: false,
                 guard: None,
+                strike: None,
             }
         });
         picture.reported_riding = player.riding;
@@ -1499,6 +1508,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             }
         } else {
             release_guard(&mut picture.mob, &mut picture.guard);
+            release_strike(&mut picture.mob, &mut picture.strike);
             picture.resting = None;
             // A sleeping visual copy can become an online player between reports.
             picture.mob.extra.ints[1] = 0;
@@ -1569,6 +1579,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                     });
                 if slot < 2 && picture.guard.is_some() {
                     picture.guard.as_mut().unwrap().held[slot] = item;
+                } else if slot == 1 && picture.strike.is_some() {
+                    picture.strike.as_mut().unwrap().held_off = item;
                 } else {
                     picture.mob.extra.set_slot_stack(slot, item);
                 }
@@ -1821,6 +1833,102 @@ fn find_visit(
     None
 }
 
+/// A click on a drawn player is visual only; the normal game attack still proceeds.
+pub(super) fn click(game: &Game<'_>) {
+    if game.screen != crate::game::Screen::Playing || game.dialog_open() { return; }
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() { observe_strike(game, state); }
+    });
+}
+
+fn observe_strike(game: &Game<'_>, state: &mut State) {
+    if !living_horizon::offline_players_enabled()
+        || !living_horizon::offline_life_enabled()
+    {
+        return;
+    }
+    let Some((eye, direction)) = game.aim() else {
+        return;
+    };
+    let wall = game
+        .clip_ray(eye, direction, 3.0)
+        .map(|hit| {
+            (0..3)
+                .map(|i| (hit.point[i] - eye[i]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .unwrap_or(3.000001);
+    let camera = glam::DVec3::from_array(eye);
+    let active = state
+        .last_player_news
+        .is_some_and(|last| state.tick.saturating_sub(last) < 60);
+    let selected = selected_players(game, state, camera, active);
+    let mut best: Option<(f64, &FarPlayer)> = None;
+    for &player in &selected {
+        if player.resting.is_none() {
+            continue;
+        }
+        let pose = if player.mob.extra.ints[1] != 0 {
+            living_horizon::aim::Pose::Sleeping
+        } else if player.mob.extra.passenger && !player.reported_riding {
+            living_horizon::aim::Pose::Sitting
+        } else {
+            living_horizon::aim::Pose::Standing
+        };
+        let p = player.mob.position;
+        if let Some(distance) =
+            living_horizon::aim::hit(eye, direction, [p.x, p.y, p.z], pose, 3.0, wall)
+        {
+            if best.is_none_or(|(old, _)| distance < old) {
+                best = Some((distance, player));
+            }
+        }
+    }
+    let Some((_, chosen)) = best else {
+        return;
+    };
+    let Some(name) = state
+        .offline_players
+        .iter()
+        .find(|(_, player)| std::ptr::eq(*player, chosen))
+        .map(|(name, _)| name.clone())
+    else {
+        return;
+    };
+    let Some(player) = state.offline_players.get_mut(&name) else {
+        return;
+    };
+    if player.guard.is_some() {
+        return;
+    }
+    if let Some(strike) = &mut player.strike {
+        strike.until = state.tick.saturating_add(30);
+        strike.from = eye;
+    } else {
+        let held_off = player.mob.extra.slot_stack(1).cloned();
+        player.strike = Some(Strike {
+            until: state.tick.saturating_add(30),
+            from: eye,
+            held_off,
+        });
+        player.mob.extra.set_slot_stack(
+            1,
+            Some(horizon_items::items::ItemStack::new("minecraft:shield", 1)),
+        );
+        player.mob.extra.using_item = 72000;
+        player.mob.extra.using_off_hand = true;
+    }
+}
+
+fn release_strike(mob: &mut Mob, strike: &mut Option<Strike>) {
+    if let Some(strike) = strike.take() {
+        mob.extra.set_slot_stack(1, strike.held_off);
+        mob.extra.using_item = 0;
+        mob.extra.using_off_hand = false;
+    }
+}
+
 fn release_guard(mob: &mut Mob, guard: &mut Option<Guard>) {
     if let Some(guard) = guard.take() {
         let [main, off] = guard.held;
@@ -1837,6 +1945,7 @@ fn tick_guard(
     mob: &mut Mob,
     motion: &mut living_horizon::player_motion::Motion,
     guard: &mut Option<Guard>,
+    strike: &mut Option<Strike>,
     tick: u64,
     scan: bool,
     anchor: [f64; 3],
@@ -1880,12 +1989,13 @@ fn tick_guard(
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, p)| p);
         if threat.is_some() && guard.is_none() {
+            let offhand = strike
+                .take()
+                .map(|strike| strike.held_off)
+                .unwrap_or_else(|| mob.extra.slot_stack(1).cloned());
             *guard = Some(Guard {
                 state: Default::default(),
-                held: [
-                    mob.extra.slot_stack(0).cloned(),
-                    mob.extra.slot_stack(1).cloned(),
-                ],
+                held: [mob.extra.slot_stack(0).cloned(), offhand],
                 retreat: Vec::new(),
                 cursor: 0,
                 retry: 0,
@@ -2025,6 +2135,9 @@ fn tick_resting(
     }
     if !enabled || !loaded || player.reported_riding {
         release_guard(&mut player.mob, &mut player.guard);
+        if !enabled || !loaded {
+            release_strike(&mut player.mob, &mut player.strike);
+        }
     }
     if !enabled && !player.reported_riding {
         resting.forget_plan();
@@ -2033,6 +2146,18 @@ fn tick_resting(
         return;
     }
     player.mob.extra.passenger = player.reported_riding;
+    if player.reported_riding && enabled && loaded {
+        if let Some(strike) = &player.strike {
+            if tick < strike.until {
+                let yaw = (-(strike.from[0] - current[0]))
+                    .atan2(strike.from[2] - current[2])
+                    .to_degrees() as f32;
+                player.motion.local_step(current, yaw);
+                return;
+            }
+        }
+        release_strike(&mut player.mob, &mut player.strike);
+    }
     if !enabled || !loaded || player.reported_riding {
         resting.forget_plan();
         player
@@ -2046,6 +2171,7 @@ fn tick_resting(
         &mut player.mob,
         &mut player.motion,
         &mut player.guard,
+        &mut player.strike,
         tick,
         guard_scan,
         anchor,
@@ -2065,6 +2191,31 @@ fn tick_resting(
         resting.visit = None;
         return;
     }
+    if let Some(strike) = &player.strike {
+        if tick < strike.until {
+            let from = strike.from;
+            if let Some(bed) = resting.bed.take() {
+                claimed.remove(&bed.head);
+                if bed.sleeping {
+                    if let Some(&stand) = bed.route.last() {
+                        if safe_resting_step(game, &player.mob, stand) {
+                            player.motion.snap(stand);
+                            current = stand;
+                        }
+                    }
+                }
+            }
+            player.mob.extra.ints[1] = 0;
+            player.mob.extra.passenger = false;
+            resting.visit = None;
+            let yaw = (-(from[0] - current[0]))
+                .atan2(from[2] - current[2])
+                .to_degrees() as f32;
+            player.motion.local_step(current, yaw);
+            return;
+        }
+    }
+    release_strike(&mut player.mob, &mut player.strike);
     // One active survey shares a fixed column budget across every offline player.
     if survey_queue.next() == Some(name) {
         let invalid = survey_job.as_ref().is_some_and(|job| {
@@ -2340,7 +2491,8 @@ fn animate_player(player: &mut FarPlayer) {
     mob.extra.previous_velocity = mob.velocity;
     mob.velocity = horizon_core::geometry::Vec3::new(x - px, y - py, z - pz);
     mob.previous_body_yaw = mob.body_yaw;
-    mob.body_yaw = if player.guard.is_some() {
+    mob.body_yaw = if player.guard.is_some() || (player.strike.is_some() && !player.reported_riding)
+    {
         player.motion.head_yaw
     } else {
         player
