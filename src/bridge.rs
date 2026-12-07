@@ -25,12 +25,18 @@ struct BoatPicture {
 }
 
 #[derive(Clone)]
-struct PlayerBoat {
-    kind: living_horizon::boats::Kind,
+struct PlayerMount {
+    kind: MountKind,
     vehicle: Option<[i32; 4]>,
     seat: [f64; 3],
     yaw: f32,
     rider_yaw: f32,
+}
+
+#[derive(Clone)]
+enum MountKind {
+    Boat(living_horizon::boats::Kind),
+    Mob(Mob),
 }
 
 #[derive(Clone)]
@@ -39,7 +45,7 @@ struct FarPlayer {
     light: u32,
     motion: living_horizon::player_motion::Motion,
     textures: Option<horizon_client::skins::Textures>,
-    boat: Option<PlayerBoat>,
+    mount: Option<PlayerMount>,
 }
 
 struct State {
@@ -869,22 +875,50 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 light: 240,
                 motion,
                 textures: None,
-                boat: None,
+                mount: None,
             }
         });
         if !player.riding {
-            picture.boat = None;
+            picture.mount = None;
         } else if let Some(mount) = &player.mount {
-            picture.boat =
-                living_horizon::boats::Kind::from_entity_id(&mount.kind).map(|kind| PlayerBoat {
-                    kind,
-                    vehicle: player.vehicle.map(uuid_words),
-                    seat: mount.seat,
-                    yaw: mount.yaw,
-                    rider_yaw: mount.rider_yaw,
-                });
-        } else if let Some(boat) = &mut picture.boat {
-            boat.vehicle = player.vehicle.map(uuid_words).or(boat.vehicle);
+            let kind = if let Some(kind) = living_horizon::boats::Kind::from_entity_id(&mount.kind)
+            {
+                Some(MountKind::Boat(kind))
+            } else if mount.nbt.len() <= 65535 {
+                let text = mount.nbt.trim();
+                horizon_core::nbt::parse_snbt(text)
+                    .ok()
+                    .and_then(|(mut tag, used)| {
+                        if used != text.len() {
+                            return None;
+                        }
+                        let horizon_core::nbt::Tag::Compound(ref mut fields) = tag else {
+                            return None;
+                        };
+                        fields.insert(
+                            "id".into(),
+                            horizon_core::nbt::Tag::String(mount.kind.as_str().into()),
+                        );
+                        horizon_client::entity_nbt::mob_from_nbt_remote(
+                            &tag,
+                            game.res.mob_types(),
+                            u32::MAX - 1,
+                            None,
+                        )
+                        .map(MountKind::Mob)
+                    })
+            } else {
+                None
+            };
+            picture.mount = kind.map(|kind| PlayerMount {
+                kind,
+                vehicle: player.vehicle.map(uuid_words),
+                seat: mount.seat,
+                yaw: mount.yaw,
+                rider_yaw: mount.rider_yaw,
+            });
+        } else if let Some(mount) = &mut picture.mount {
+            mount.vehicle = player.vehicle.map(uuid_words).or(mount.vehicle);
         }
         picture.mob.extra.passenger = player.riding;
         if let Some(look) = &player.look {
@@ -984,9 +1018,9 @@ fn animate_player(player: &mut FarPlayer) {
     mob.velocity = horizon_core::geometry::Vec3::new(x - px, y - py, z - pz);
     mob.previous_body_yaw = mob.body_yaw;
     mob.body_yaw = player
-        .boat
+        .mount
         .as_ref()
-        .map_or(player.motion.body_yaw, |boat| boat.yaw + boat.rider_yaw);
+        .map_or(player.motion.body_yaw, |mount| mount.yaw + mount.rider_yaw);
     mob.previous_yaw = mob.yaw;
     mob.yaw = player.motion.head_yaw;
     mob.previous_head_yaw = mob.head_yaw;
@@ -1033,7 +1067,10 @@ fn draw_boats(
     let mut player_boats = Vec::new();
     let mut claimed = HashSet::new();
     for (_, player) in players {
-        let Some(boat) = &player.boat else { continue };
+        let Some(boat) = &player.mount else { continue };
+        let MountKind::Boat(kind) = &boat.kind else {
+            continue;
+        };
         if boat
             .vehicle
             .is_some_and(|id| live.contains(&id) || !claimed.insert(id))
@@ -1049,7 +1086,7 @@ fn draw_boats(
             player_boats.push((
                 distance,
                 BoatPicture {
-                    kind: boat.kind,
+                    kind: *kind,
                     position,
                     yaw: boat.yaw,
                     light: player.light,
@@ -1208,14 +1245,71 @@ pub(super) fn draw(
         let active = state
             .last_player_news
             .is_some_and(|last| state.tick.saturating_sub(last) < 60);
+        let live_names: HashSet<_> = game
+            .mobs
+            .iter()
+            .filter_map(|m| game.remote_player_name(m.id))
+            .collect();
+        let players = state
+            .online_players
+            .iter()
+            .chain(
+                state
+                    .offline_players
+                    .iter()
+                    .filter(|(name, _)| !state.online_players.contains_key(*name)),
+            )
+            .filter(|(name, _)| active && !live_names.contains(name.as_str()));
+        let mut mount_mobs = Vec::new();
+        let mut claimed = HashSet::new();
+        for (_, player) in players {
+            let Some(mount) = &player.mount else { continue };
+            let MountKind::Mob(template) = &mount.kind else {
+                continue;
+            };
+            if mount
+                .vehicle
+                .is_some_and(|id| live.contains(&id) || !claimed.insert(id))
+            {
+                continue;
+            }
+            let previous = living_horizon::boats::mount_position(
+                player.motion.previous,
+                mount.seat,
+                mount.yaw,
+            );
+            let position = living_horizon::boats::mount_position(
+                player.motion.position,
+                mount.seat,
+                mount.yaw,
+            );
+            let distance = (glam::DVec3::from_array(position) - camera).length_squared();
+            if distance > 4000.0 * 4000.0 {
+                continue;
+            }
+            let mut mob = template.clone();
+            mob.previous = horizon_core::geometry::Vec3::new(previous[0], previous[1], previous[2]);
+            mob.position = horizon_core::geometry::Vec3::new(position[0], position[1], position[2]);
+            mob.yaw = mount.yaw;
+            mob.previous_yaw = mount.yaw;
+            mob.body_yaw = mount.yaw;
+            mob.previous_body_yaw = mount.yaw;
+            mob.head_yaw = mount.yaw;
+            mob.previous_head_yaw = mount.yaw;
+            mob.limb_position = player.mob.limb_position;
+            mob.limb_speed = player.mob.limb_speed;
+            mob.previous_limb_speed = player.mob.previous_limb_speed;
+            mount_mobs.push((distance, mob, player.light));
+        }
         let mut hidden = live.clone();
+        hidden.extend(claimed.iter().copied());
         if active {
             hidden.extend(state.shared.keys().copied());
         }
         let shared = state
             .shared
             .iter()
-            .filter(|(id, _)| active && !live.contains(*id))
+            .filter(|(id, _)| active && !live.contains(*id) && !claimed.contains(*id))
             .map(|(_, p)| p);
         let mut visible: Vec<_> = shared
             .chain(state.memories.distant(&hidden))
@@ -1225,6 +1319,11 @@ pub(super) fn draw(
                 (distance <= 512.0 * 512.0).then_some((distance, &picture.mob, picture.light))
             })
             .collect();
+        visible.extend(
+            mount_mobs
+                .iter()
+                .map(|(distance, mob, light)| (*distance, mob, *light)),
+        );
         // A server can keep tracking a mob after the vanilla renderer's own
         // entity-distance cutoff. Draw that live mob once beyond the cutoff.
         for mob in &game.mobs {
