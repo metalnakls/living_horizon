@@ -342,8 +342,11 @@ pub(super) fn observe(game: &mut Game<'_>) {
             .filter_map(|p| p.resting.as_ref()?.warm.as_ref().map(|w| w.spot)).collect();
         let mut fish_claimed: Vec<[i32; 3]> = state.offline_players.values().filter_map(|p| p.fishing.as_ref().map(|f| f.spot)).collect();
         let gazed = gaze_target(game, state);
+        let active = state.last_player_news.is_some_and(|last| state.tick.saturating_sub(last) < 60);
+        let visible: HashSet<*const FarPlayer> = selected_players(game,state,glam::DVec3::new(viewer.x,viewer.y,viewer.z),active).into_iter().map(|p| p as *const FarPlayer).collect();
         let creepers: Vec<_> = game.mobs.iter().filter(|m| m.kind.species == horizon_client::mobs::Species::Creeper && !m.removed).map(|m| living_horizon::blast::Creeper { id:m.id, position:[m.position.x,m.position.y,m.position.z],swell:m.swell,max_swell:m.max_swell }).collect();
         let mut fish_effects = Vec::new();
+        let mut env_effects = Vec::new();
         for (name, player) in &mut state.offline_players {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
@@ -379,8 +382,17 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 player.gaze = None;
                 player.mob.extra.crouching = false;
             }
+            if (state.tick+phase)%5 == 0 && env_effects.len()<128 && visible.contains(&(player as *const FarPlayer)) {
+                if let Some(swirl)=environment_swirl(game,player) {
+                    let mut random=state.tick ^ name.bytes().fold(0u64,|n,b|n.wrapping_mul(31).wrapping_add(u64::from(b)));
+                    let mut sample=|| { random=random.wrapping_add(0x9e3779b97f4a7c15); let mut z=random; z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9); z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb); ((z^(z>>31))>>11) as f64 / ((1u64<<53) as f64) };
+                    let p=player.motion.position;
+                    for _ in 0..2 { env_effects.push(([p[0]+(sample()-0.5)*0.6,p[1]+sample()*1.8,p[2]+(sample()-0.5)*0.6],swirl.rgba())); }
+                }
+            }
             resolve_skin(game, name, player);
         }
+        for (at,color) in env_effects { game.particles.add(&horizon_client::particles::ParticleOptions::colored(horizon_client::particles::ParticleType::EntityEffect,color),at,[0.;3]); }
         for effect in fish_effects {
             use horizon_client::particles::{ParticleOptions, ParticleType};
             match effect {
@@ -1841,6 +1853,28 @@ fn release_fishing(player: &mut FarPlayer) {
         if let Some(guard) = &mut player.guard { guard.held[0] = fish.held; }
         else { player.mob.extra.set_slot_stack(0, fish.held); }
     }
+}
+
+/// Match the source's body-column fire check and eye-level fluid height.
+fn environment_swirl(game: &Game<'_>, player: &FarPlayer) -> Option<living_horizon::environment::Swirl> {
+    if player.reported_riding || player.resting.is_none() || !living_horizon::offline_life_enabled() { return None; }
+    let p=player.motion.position; let viewer=game.player.as_ref()?;
+    let dx=viewer.position.x-p[0]; let dz=viewer.position.z-p[2];
+    if dx*dx+dz*dz >= 48.*48. { return None; }
+    let x=p[0].floor() as i32; let z=p[2].floor() as i32;
+    let height=player.mob.dims().1; let eye=p[1]+player.mob.dims().2;
+    if !height.is_finite() || !(0.0..=16.0).contains(&height) || !eye.is_finite() { return None; }
+    let mut fire=false;
+    for y in (p[1].floor() as i32)..=((p[1]+height).floor() as i32) {
+        if !game.world.is_loaded_at(x,y,z) { return None; }
+        let state=game.world.block(x,y,z); let facts=game.res.facts().get(state);
+        if facts.fluid == horizon_items::blocks::Fluid::Lava || game.res.items().block_in_tag("minecraft:fire",&facts.name)
+            || facts.name.as_ref()=="minecraft:magma_block" || (facts.name.ends_with("campfire") && game.res.animate().is_lit_campfire(state.0)) { fire=true; break; }
+    }
+    let y=eye.floor() as i32;
+    if !game.world.is_loaded_at(x,y,z) { return None; }
+    let water=game.fluid_height_of(x,y,z,Some(horizon_items::blocks::Fluid::Water)).map(|(h,_)|h);
+    living_horizon::environment::swirl(fire,eye,y,water)
 }
 
 /// A solid roof or leaves within the source's 20-block shelter range.
