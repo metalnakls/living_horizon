@@ -3,7 +3,7 @@ use std::{fs, io, path::Path};
 pub fn default_for(key: &str) -> Option<&'static str> {
     match key {
         "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
-        | "offline_players" => Some("true"),
+        | "offline_players" | "offline_life" => Some("true"),
         "offline_limit" => Some("256"),
         "bird_density" => Some("100"),
         "bird_distance" => Some("800"),
@@ -17,7 +17,7 @@ pub fn default_for(key: &str) -> Option<&'static str> {
 fn valid(key: &str, value: &str) -> bool {
     match key {
         "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
-        | "offline_players" => {
+        | "offline_players" | "offline_life" => {
             matches!(value, "true" | "false")
         }
         "offline_limit" | "bird_density" | "bird_distance" | "bird_height" | "bird_size"
@@ -95,6 +95,8 @@ mod tests {
         assert_eq!(default_for("offline_limit"), Some("256"));
         assert!(valid("offline_limit", "0") && valid("offline_limit", "1001"));
         assert!(!valid("offline_limit", "1002") && !valid("offline_limit", "1.5"));
+        assert_eq!(default_for("offline_life"), Some("true"));
+        assert!(valid("offline_life", "true") && valid("offline_life", "false"));
         assert_eq!(default_for("offline_players"), Some("true"));
         assert!(valid("offline_players", "true") && valid("offline_players", "false"));
         assert!(!valid("offline_players", "invalid"));

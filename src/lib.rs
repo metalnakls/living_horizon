@@ -8,6 +8,7 @@ pub mod pages;
 pub mod paths;
 pub mod player_motion;
 pub mod protocol;
+pub mod resting;
 pub mod setting_history;
 pub mod snapshot;
 
@@ -24,6 +25,7 @@ thread_local! {
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
+    static OFFLINE_LIFE: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIMIT: Cell<usize> = const { Cell::new(256) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
     static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
@@ -45,6 +47,10 @@ pub fn offline_limit() -> usize {
     OFFLINE_LIMIT.get()
 }
 
+pub fn offline_life_enabled() -> bool {
+    OFFLINE_LIFE.get()
+}
+
 pub fn offline_players_enabled() -> bool {
     OFFLINE_PLAYERS.get()
 }
@@ -63,6 +69,9 @@ pub fn bird_options() -> birds::Options {
     BIRD_OPTIONS.get()
 }
 fn sync_settings(host: &dyn mod_api::ClientHost) {
+    if let Some(value) = host.setting_bool("offline_life") {
+        OFFLINE_LIFE.set(value);
+    }
     if let Some(value) = host.setting_f64("offline_limit") {
         OFFLINE_LIMIT.set(distances::offline_limit(value));
     }
@@ -177,6 +186,7 @@ impl mod_api::Hooks for LivingHorizon {
         );
         for (key, label) in [
             ("offline_players", "living_horizon.setting.offline_players"),
+            ("offline_life", "living_horizon.setting.offline_life"),
             ("distant_mobs", "living_horizon.setting.distant_mobs"),
             (
                 "distant_entities",

@@ -1,6 +1,7 @@
 {
   "living_horizon.setting.offline_limit": "Offline Player Limit",
   "living_horizon.setting.offline_limit.tooltip": "Show the nearest offline players. 1001 shows all available.",
+  "living_horizon.setting.offline_life": "Offline Life",
   "living_horizon.setting.offline_players": "Offline Players",
   "living_horizon.setting.sky_birds": "Sky Birds",
   "living_horizon.setting.sky_birds.tooltip": "Show distant birds in the overworld.",

@@ -9,47 +9,48 @@ struct Step {
     x: f64,
     z: f64,
     pause: u32,
+    graze: bool,
 }
-const fn step(x: f64, z: f64, pause: u32) -> Step {
-    Step { x, z, pause }
+const fn step(x: f64, z: f64, pause: u32, graze: bool) -> Step {
+    Step { x, z, pause, graze }
 }
 // The same paths, from widest to narrowest, as Living Horizon's MobAnimations.
 const PATHS: &[&[Step]] = &[
     &[
-        step(0., 3., 60),
-        step(2.5, 5., 50),
-        step(4.5, 3.5, 70),
-        step(3.5, 0.5, 40),
-        step(0., 0., 90),
+        step(0., 3., 60, true),
+        step(2.5, 5., 50, false),
+        step(4.5, 3.5, 70, true),
+        step(3.5, 0.5, 40, false),
+        step(0., 0., 90, false),
     ],
     &[
-        step(1., 3., 30),
-        step(0., 6., 110),
-        step(-1., 3., 40),
-        step(0., 0., 80),
+        step(1., 3., 30, false),
+        step(0., 6., 110, true),
+        step(-1., 3., 40, false),
+        step(0., 0., 80, false),
     ],
     &[
-        step(1.5, 1.5, 30),
-        step(-1., 3., 60),
-        step(1., 5., 70),
-        step(0., 2.5, 30),
-        step(0., 0., 80),
+        step(1.5, 1.5, 30, false),
+        step(-1., 3., 60, true),
+        step(1., 5., 70, false),
+        step(0., 2.5, 30, true),
+        step(0., 0., 80, false),
     ],
     &[
-        step(-2., 2., 40),
-        step(-1., 4., 70),
-        step(2., 4., 40),
-        step(2., 1., 60),
-        step(0., 0., 70),
+        step(-2., 2., 40, false),
+        step(-1., 4., 70, true),
+        step(2., 4., 40, false),
+        step(2., 1., 60, true),
+        step(0., 0., 70, false),
     ],
     &[
-        step(0., 2., 60),
-        step(1.8, 2.5, 40),
-        step(2., 0.5, 60),
-        step(0., 0., 80),
+        step(0., 2., 60, true),
+        step(1.8, 2.5, 40, false),
+        step(2., 0.5, 60, true),
+        step(0., 0., 80, false),
     ],
-    &[step(0., 3., 100), step(0., 0., 80)],
-    &[step(0., 1.5, 80), step(0., 0., 100)],
+    &[step(0., 3., 100, true), step(0., 0., 80, false)],
+    &[step(0., 1.5, 80, true), step(0., 0., 100, false)],
 ];
 
 #[derive(Clone)]
@@ -92,6 +93,7 @@ pub struct Pose {
     pub position: [f64; 3],
     pub yaw: f32,
     pub walking: bool,
+    pub grazing: bool,
 }
 fn transform(x: f64, z: f64, angle: f64, mirror: bool) -> (f64, f64) {
     let x = if mirror { -x } else { x };
@@ -167,6 +169,13 @@ impl Plan {
             width,
         })
     }
+    /// A refresh of the same route can keep its animation phase.
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.angle == other.angle
+            && self.mirror == other.mirror
+            && self.ground.origin == other.ground.origin
+    }
     /// Move only onto the sampled ground; even a catch-up shortcut may not cross an edge.
     pub fn step_toward(&self, from: [f64; 3], target: [f64; 2]) -> Option<[f64; 3]> {
         let dx = target[0] - from[0];
@@ -216,6 +225,7 @@ impl Plan {
                     ],
                     yaw: (hz.atan2(hx).to_degrees() - 90.) as f32,
                     walking: moving,
+                    grazing: !moving && p.graze,
                 };
             }
             t -= walk + p.pause;
@@ -234,6 +244,20 @@ mod tests {
             heights: [64.; SIZE * SIZE],
         }
     }
+    #[test]
+    fn pauses_preserve_the_original_sitting_markers() {
+        let plan = Plan::choose(flat(), 0.6, 42).unwrap();
+        let mut grazing = false;
+        let mut walking = false;
+        for tick in 0..plan.duration {
+            let pose = plan.sample(u64::from(tick));
+            assert!(!(pose.walking && pose.grazing));
+            grazing |= pose.grazing;
+            walking |= pose.walking;
+        }
+        assert!(walking && grazing);
+    }
+
     #[test]
     fn loops_are_bounded_and_return_home() {
         let p = Plan::choose(flat(), 0.9, 42).unwrap();

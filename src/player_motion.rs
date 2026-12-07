@@ -4,6 +4,7 @@ pub struct Motion {
     pub position: [f64; 3],
     pub previous: [f64; 3],
     target: [f64; 3],
+    direct: bool,
     velocity: [f64; 2],
     pub body_yaw: f32,
     pub head_yaw: f32,
@@ -17,6 +18,7 @@ impl Motion {
             position,
             previous: position,
             target: position,
+            direct: false,
             velocity: [0., 0.],
             body_yaw: yaw,
             head_yaw: yaw,
@@ -27,9 +29,23 @@ impl Motion {
     }
     pub fn report(&mut self, position: [f64; 3], yaw: f32, pitch: f32, gliding: bool) {
         self.target = position;
+        self.direct = false;
         self.head_yaw = yaw;
         self.target_pitch = pitch;
         self.gliding = gliding;
+    }
+    /// Follow a validated local step exactly; frames still interpolate between ticks.
+    pub fn local_step(&mut self, position: [f64; 3], yaw: f32) {
+        self.report(position, yaw, 0., false);
+        self.direct = true;
+    }
+    /// Reset a visual copy without interpolating from its previous position.
+    pub fn snap(&mut self, position: [f64; 3]) {
+        self.position = position;
+        self.previous = position;
+        self.target = position;
+        self.velocity = [0., 0.];
+        self.direct = false;
     }
     /// A 0.2-second exponential follow; moves over 64 blocks are teleports.
     pub fn tick(&mut self) -> f32 {
@@ -41,7 +57,11 @@ impl Motion {
             self.previous = self.target;
             self.velocity = [0., 0.];
         } else {
-            let k = 1.0 - (-0.25f64).exp();
+            let k = if self.direct {
+                1.0
+            } else {
+                1.0 - (-0.25f64).exp()
+            };
             for i in 0..3 {
                 self.position[i] += (self.target[i] - self.position[i]) * k;
             }
@@ -50,6 +70,7 @@ impl Motion {
                     (self.position[axis] - self.previous[axis] - self.velocity[i]) * 0.2;
             }
         }
+        self.direct = false;
         let speed = self.velocity[0].hypot(self.velocity[1]);
         self.body_yaw = if speed > 0.03 {
             (-self.velocity[0]).atan2(self.velocity[1]).to_degrees() as f32
@@ -71,6 +92,18 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_steps_move_exactly_and_keep_previous_frame() {
+        let mut p = Motion::new([0., 64., 0.], 0., 0., false);
+        p.local_step([0.11, 64., 0.], 90.);
+        p.tick();
+        assert_eq!(p.previous, [0., 64., 0.]);
+        assert_eq!(p.position, [0.11, 64., 0.]);
+        p.report([1., 64., 0.], 90., 0., false);
+        p.tick();
+        assert!(p.position[0] > 0.11 && p.position[0] < 1.);
+    }
+
     #[test]
     fn smooths_reports_and_animates_motion() {
         let mut p = Motion::new([0., 64., 0.], 0., 0., false);

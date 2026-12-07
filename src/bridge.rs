@@ -48,6 +48,8 @@ struct FarPlayer {
     motion: living_horizon::player_motion::Motion,
     textures: Option<horizon_client::skins::Textures>,
     mount: Option<PlayerMount>,
+    resting: Option<living_horizon::resting::Resting>,
+    reported_riding: bool,
 }
 
 struct State {
@@ -174,11 +176,13 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 idle(picture, *id, state.tick, viewer, game.view_scale());
             }
         }
-        for (name, player) in state
-            .online_players
-            .iter_mut()
-            .chain(state.offline_players.iter_mut())
-        {
+        for (name, player) in &mut state.online_players {
+            animate_player(player);
+            resolve_skin(game, name, player);
+        }
+        let mut resting_budget = 2;
+        for (name, player) in &mut state.offline_players {
+            tick_resting(game, name, player, state.tick, &mut resting_budget);
             animate_player(player);
             resolve_skin(game, name, player);
         }
@@ -235,7 +239,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                             return None;
                         }
                         budget -= 1;
-                        let plan = ground_plan(game, mob, id);
+                        let plan = ground_plan(game, mob, id, false);
                         if plan.is_none() {
                             state.path_retry.insert(id, state.tick + 200);
                         } else {
@@ -563,7 +567,12 @@ fn persist(state: &mut State, wait: bool) {
     }
 }
 
-fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizon::paths::Plan> {
+fn ground_plan(
+    game: &Game<'_>,
+    mob: &Mob,
+    id: [i32; 4],
+    loaded_only: bool,
+) -> Option<living_horizon::paths::Plan> {
     use horizon_items::blocks::Fluid;
     let p = mob.position;
     let origin = [p.x, p.y, p.z];
@@ -579,6 +588,9 @@ fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizo
             let x = bx + i as i32 - 8;
             let z = bz + j as i32 - 8;
             if !game.world.is_loaded_at(x, by, z) {
+                if loaded_only {
+                    continue;
+                }
                 if let Some((state, top)) = living_horizon::distant_ground(
                     &game.save.root,
                     game.dim.id(),
@@ -633,6 +645,9 @@ fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizo
     }
     let own = 8 * 17 + 8;
     if !heights[own].is_finite() || (heights[own] - p.y).abs() > 0.6 {
+        if loaded_only {
+            return None;
+        }
         heights[own] = p.y;
     }
     let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
@@ -870,7 +885,7 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     .is_some_and(|until| *until > state.tick)
             {
                 path_budget -= 1;
-                plan = ground_plan(game, &mob, id);
+                plan = ground_plan(game, &mob, id, false);
                 if plan.is_some() {
                     state.path_retry.remove(&id);
                 } else {
@@ -984,8 +999,23 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 motion,
                 textures: None,
                 mount: None,
+                resting: None,
+                reported_riding: false,
             }
         });
+        picture.reported_riding = player.riding;
+        let changed = if offline {
+            match &mut picture.resting {
+                Some(resting) => resting.report(player.position),
+                slot @ None => {
+                    *slot = Some(living_horizon::resting::Resting::new(player.position));
+                    true
+                }
+            }
+        } else {
+            picture.resting = None;
+            true
+        };
         if !player.riding {
             picture.mount = None;
         } else if let Some(mount) = &player.mount {
@@ -1065,9 +1095,11 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 horizon_client::skins::unpack_known(value, signature)
             });
         }
-        picture
-            .motion
-            .report(player.position, player.yaw, player.pitch, player.gliding);
+        if changed {
+            picture
+                .motion
+                .report(player.position, player.yaw, player.pitch, player.gliding);
+        }
         // Retain a skin already observed after its live player leaves tracking range.
         if let Some(live) = game
             .mobs
@@ -1117,6 +1149,102 @@ fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
     }
 }
 
+fn tick_resting(
+    game: &Game<'_>,
+    name: &str,
+    player: &mut FarPlayer,
+    tick: u64,
+    budget: &mut usize,
+) {
+    let Some(resting) = &mut player.resting else {
+        return;
+    };
+    let enabled = living_horizon::offline_life_enabled();
+    let anchor = resting.anchor;
+    let current = player.motion.position;
+    let loaded = game.world.is_loaded_at(
+        anchor[0].floor() as i32,
+        anchor[1].floor() as i32,
+        anchor[2].floor() as i32,
+    ) && game.world.is_loaded_at(
+        current[0].floor() as i32,
+        current[1].floor() as i32,
+        current[2].floor() as i32,
+    );
+    if !enabled && !player.reported_riding {
+        resting.forget_plan();
+        player.motion.snap(anchor);
+        player.mob.extra.passenger = true;
+        return;
+    }
+    player.mob.extra.passenger = player.reported_riding;
+    if !enabled || !loaded || player.reported_riding {
+        resting.forget_plan();
+        player
+            .motion
+            .report(current, player.motion.head_yaw, 0., false);
+        return;
+    }
+    if resting.needs_plan(tick) && *budget > 0 {
+        *budget -= 1;
+        let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
+        let mut at_anchor = player.mob.clone();
+        at_anchor.position = horizon_core::geometry::Vec3::new(anchor[0], anchor[1], anchor[2]);
+        resting.set_plan(ground_plan(game, &at_anchor, id, true), tick);
+    }
+    let (next, yaw, seated) =
+        resting
+            .next(current, tick)
+            .unwrap_or((current, player.motion.head_yaw, false));
+    let (width, height, _) = player.mob.dims();
+    let safe = living_horizon::resting::safe_step(
+        |at, check| {
+            use living_horizon::resting::Check;
+            if !game.world.is_loaded_at(at[0], at[1], at[2]) {
+                return false;
+            }
+            let state = game.world.block(at[0], at[1], at[2]);
+            let facts = game.res.facts().get(state);
+            if facts.fluid != horizon_items::blocks::Fluid::None {
+                return false;
+            }
+            let shape = game.block_collision_shape(at);
+            match check {
+                Check::Body { min, max } => !shape.boxes().iter().any(|b| {
+                    let a = b.min_position();
+                    let z = b.max_position();
+                    a.x < max[0]
+                        && z.x > min[0]
+                        && a.y < max[1]
+                        && z.y > min[1]
+                        && a.z < max[2]
+                        && z.z > min[2]
+                }),
+                Check::Support { x, z, top } => {
+                    !facts.classes.iter().any(|c| c.ends_with("LeavesBlock"))
+                        && shape.boxes().iter().any(|b| {
+                            let a = b.min_position();
+                            let m = b.max_position();
+                            x >= a.x && x <= m.x && z >= a.z && z <= m.z && (m.y - top).abs() < 0.01
+                        })
+                }
+            }
+        },
+        next,
+        width,
+        height,
+    );
+    if safe {
+        player.mob.extra.passenger = seated && game.world.day_time.rem_euclid(24000) < 12000;
+        player.motion.local_step(next, yaw);
+    } else {
+        resting.set_plan(None, tick);
+        player
+            .motion
+            .report(current, player.motion.head_yaw, 0., false);
+    }
+}
+
 fn animate_player(player: &mut FarPlayer) {
     let walk = player.motion.tick();
     let mob = &mut player.mob;
@@ -1142,6 +1270,11 @@ fn animate_player(player: &mut FarPlayer) {
     mob.limb_position += mob.limb_speed;
     mob.extra.fall_flying = player.motion.gliding;
     mob.tick_avatar_pose(false);
+    if player.resting.is_some() && mob.extra.passenger && !player.reported_riding {
+        // The native seated pose assumes a raised vehicle seat; lower only its visual copy.
+        mob.position.y -= 0.5;
+        mob.previous.y -= 0.5;
+    }
     mob.age = mob.age.wrapping_add(1);
 }
 
