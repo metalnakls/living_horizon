@@ -112,6 +112,9 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
     if let Some(v) = host.setting_f64("bird_size") {
         options.size = v;
     }
+    if let Some(v) = host.setting_bool("bird_flocks") { options.flocks = v; }
+    if let Some(v) = host.setting_bool("bird_geese") { options.geese = v; }
+    if let Some(v) = host.setting_bool("bird_raptors") { options.raptors = v; }
     BIRD_OPTIONS.set(options);
     let mut limits = DISTANCES.get();
     if let Some(v) = host.setting_f64("mob_distance") {
@@ -146,6 +149,11 @@ impl mod_api::Hooks for LivingHorizon {
             mod_api::SettingSpec::toggle("sky_birds", "living_horizon.setting.sky_birds", true)
                 .tooltip("living_horizon.setting.sky_birds.tooltip"),
         );
+        for (key,label) in [
+            ("bird_flocks","living_horizon.setting.bird_flocks"),
+            ("bird_geese","living_horizon.setting.bird_geese"),
+            ("bird_raptors","living_horizon.setting.bird_raptors"),
+        ] { let _ = registrar.register_setting(mod_api::SettingSpec::toggle(key,label,true)); }
         for (key, label, min, max, default) in [
             (
                 "bird_density",

@@ -77,6 +77,9 @@ pub struct Options {
     pub distance: f64,
     pub height: f64,
     pub size: f64,
+    pub flocks: bool,
+    pub geese: bool,
+    pub raptors: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -85,6 +88,9 @@ impl Default for Options {
             distance: 800.,
             height: 30.,
             size: 1.,
+            flocks: true,
+            geese: true,
+            raptors: true,
         }
     }
 }
@@ -150,7 +156,7 @@ impl Sky {
             }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
-            if f.age >= f.life || (raining && f.age > 200) {
+            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors } {
                 let positions: Vec<_> = f
                     .birds
                     .iter()
@@ -206,7 +212,7 @@ impl Sky {
                 }
                 any_near |= (b.position[0]-viewer[0]).hypot(b.position[2]-viewer[2]) < reach*1.3;
             }
-            if (raining && thermal.age>200) || (leaving && !any_near) {
+            if !self.options.raptors || (raining && thermal.age>200) || (leaving && !any_near) {
                 let birds=thermal.birds.iter().map(|b| {
                     let angle=self.random.unit()*TAU; let speed=0.18+self.random.unit()*0.12;
                     let velocity=[angle.sin()*speed,0.06+self.random.unit()*0.08,angle.cos()*speed];
@@ -221,7 +227,7 @@ impl Sky {
             let density=self.options.density/100.; let pace=if density<=0. {900} else {(900./density).max(40.) as u32};
             self.raptor_cooldown=pace/2+self.random.integer(pace);
             let limit=(2.*density).round() as usize;
-            if day && !raining && self.thermals.iter().filter(|t|t.departure.is_none()).count()<limit {
+            if day && !raining && self.options.raptors && self.thermals.iter().filter(|t|t.departure.is_none()).count()<limit {
                 let r=&mut self.random; let bearing=r.unit()*TAU; let distance=60.+r.unit()*(reach*0.85-60.);
                 let center=[viewer[0]-bearing.sin()*distance,viewer[1].max(sea)+self.options.height.max(0.)+5.+r.unit()*80.,viewer[2]+bearing.cos()*distance];
                 let angle=r.unit()*TAU; let wind=[-angle.sin()*0.015,angle.cos()*0.015]; let stay=2400+r.integer(3600);
@@ -256,6 +262,7 @@ impl Sky {
             let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
+                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors }
                 || self
                     .flocks
                     .iter()
@@ -440,6 +447,23 @@ fn keep_clear(position: [f64; 3], viewer: [f64; 3], eye_height: f64) -> [f64; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn species_switches_stop_new_groups_and_scatter_existing_ones() {
+        let mut sky=Sky::new(17); sky.cooldown=[1,1]; sky.raptor_cooldown=1;
+        sky.tick([0.,64.,0.],1.62,63.,true,false,300.);
+        assert_eq!(sky.flocks.len(),2); assert_eq!(sky.thermals.len(),1);
+        sky.configure(Options { raptors:false, ..Options::default() });
+        sky.tick([0.,64.,0.],1.62,63.,true,false,300.);
+        assert!(sky.thermals.iter().all(|t|t.departure.is_some()));
+        assert!(sky.flocks.iter().all(|f|f.departure.is_none()));
+        for _ in 0..120 { sky.tick([0.,64.,0.],1.62,63.,true,false,300.); }
+        assert!(sky.thermals.is_empty());
+        sky.configure(Options { flocks:false, geese:false, raptors:false, ..Options::default() });
+        sky.tick([0.,64.,0.],1.62,63.,true,false,300.);
+        assert!(sky.flocks.iter().all(|f|f.departure.is_some()));
+        for _ in 0..120 { sky.tick([0.,64.,0.],1.62,63.,true,false,300.); }
+        assert_eq!(sky.birds().count(),0);
+    }
     #[test]
     fn raptors_circle_with_bounded_population_and_depart_in_rain() {
         let mut sky=Sky::new(17); sky.raptor_cooldown=1;

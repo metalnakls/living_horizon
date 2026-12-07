@@ -15,5 +15,8 @@
   "living_horizon.setting.player_distance": "Player Distance (blocks)",
   "living_horizon.setting.distant_mobs": "Distant Mobs",
   "living_horizon.setting.distant_entities": "Distant Entities",
-  "living_horizon.setting.distant_players": "Distant Players"
+  "living_horizon.setting.distant_players": "Distant Players",
+  "living_horizon.setting.bird_flocks": "Flocks",
+  "living_horizon.setting.bird_geese": "Geese",
+  "living_horizon.setting.bird_raptors": "Birds of prey"
 }
