@@ -72,8 +72,19 @@ pub fn safe_step(
 }
 
 #[derive(Clone)]
+pub struct BedJourney {
+    pub head: [i32; 3],
+    pub facing: i32,
+    pub route: Vec<[f64; 3]>,
+    pub cursor: usize,
+    pub sleeping: bool,
+}
+
+#[derive(Clone)]
 pub struct Resting {
     pub anchor: [f64; 3],
+    pub bed: Option<BedJourney>,
+    pub bed_retry: u64,
     plan: Option<Plan>,
     started: u64,
     checked: u64,
@@ -83,6 +94,8 @@ impl Resting {
     pub fn new(anchor: [f64; 3]) -> Self {
         Self {
             anchor,
+            bed: None,
+            bed_retry: 0,
             plan: None,
             started: 0,
             checked: 0,
@@ -94,6 +107,8 @@ impl Resting {
         let changed = (0..3).any(|i| (anchor[i] - self.anchor[i]).abs() > 0.01);
         if changed {
             self.anchor = anchor;
+            self.bed = None;
+            self.bed_retry = 0;
             self.plan = None;
             self.retry = 0;
         }

@@ -68,6 +68,59 @@ impl Ground {
         let h = self.heights[i as usize * SIZE + j as usize];
         h.is_finite().then_some(h)
     }
+    /// Find a bounded cardinal route to a reachable cell beside a target block.
+    pub fn route_adjacent(
+        &self,
+        from: [f64; 3],
+        target: [i32; 3],
+        width: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        use std::collections::{HashMap, VecDeque};
+        let start = (from[0].floor() as i32, from[2].floor() as i32);
+        let point = |p: (i32, i32)| -> Option<[f64; 3]> {
+            let x = f64::from(p.0) + 0.5;
+            let z = f64::from(p.1) + 0.5;
+            Some([x, self.walkable(x, z, width)?, z])
+        };
+        let first = point(start)?;
+        if (first[1] - from[1]).abs() > STEP {
+            return None;
+        }
+        let mut queue = VecDeque::from([start]);
+        let mut parent = HashMap::from([(start, start)]);
+        while let Some(p) = queue.pop_front() {
+            let at = point(p)?;
+            if (p.0 - target[0]).abs() + (p.1 - target[2]).abs() == 1
+                && (at[1] - f64::from(target[1])).abs() <= STEP
+            {
+                let mut route = vec![at];
+                let mut node = p;
+                while node != start {
+                    node = parent[&node];
+                    route.push(point(node)?);
+                }
+                route.reverse();
+                return Some(route);
+            }
+            for next in [
+                (p.0 + 1, p.1),
+                (p.0 - 1, p.1),
+                (p.0, p.1 + 1),
+                (p.0, p.1 - 1),
+            ] {
+                if parent.contains_key(&next) {
+                    continue;
+                }
+                let Some(to) = point(next) else { continue };
+                if (to[1] - at[1]).abs() > STEP {
+                    continue;
+                }
+                parent.insert(next, p);
+                queue.push_back(next);
+            }
+        }
+        None
+    }
     fn walkable(&self, x: f64, z: f64, width: f64) -> Option<f64> {
         let h = self.height(x, z)?;
         let half = (width / 2.0 - 0.1).max(0.2);
@@ -237,6 +290,30 @@ impl Plan {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routes_around_unknown_ground_and_rejects_unreachable_beds() {
+        let mut ground = super::Ground {
+            origin: [0.5, 64., 0.5],
+            heights: [64.; 289],
+        };
+        for z in -8..=7 {
+            ground.heights[9 * 17 + (z + 8) as usize] = f64::NAN;
+        }
+        let route = ground
+            .route_adjacent([0.5, 64., 0.5], [3, 64, 0], 0.6)
+            .unwrap();
+        assert!(route.iter().any(|p| p[2] > 7.));
+        let end = route.last().unwrap();
+        assert_eq!(
+            (end[0].floor() as i32 - 3).abs() + (end[2].floor() as i32).abs(),
+            1
+        );
+        ground.heights[9 * 17 + 16] = f64::NAN;
+        assert!(ground
+            .route_adjacent([0.5, 64., 0.5], [3, 64, 0], 0.6)
+            .is_none());
+    }
+
     use super::*;
     fn flat() -> Ground {
         Ground {

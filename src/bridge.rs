@@ -181,8 +181,10 @@ pub(super) fn observe(game: &mut Game<'_>) {
             resolve_skin(game, name, player);
         }
         let mut resting_budget = 2;
+        let mut claimed: HashSet<[i32; 3]> = state.offline_players.values()
+            .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
         for (name, player) in &mut state.offline_players {
-            tick_resting(game, name, player, state.tick, &mut resting_budget);
+            tick_resting(game, name, player, state.tick, &mut resting_budget, &mut claimed);
             animate_player(player);
             resolve_skin(game, name, player);
         }
@@ -567,12 +569,11 @@ fn persist(state: &mut State, wait: bool) {
     }
 }
 
-fn ground_plan(
+fn sample_ground(
     game: &Game<'_>,
     mob: &Mob,
-    id: [i32; 4],
     loaded_only: bool,
-) -> Option<living_horizon::paths::Plan> {
+) -> Option<living_horizon::paths::Ground> {
     use horizon_items::blocks::Fluid;
     let p = mob.position;
     let origin = [p.x, p.y, p.z];
@@ -650,12 +651,18 @@ fn ground_plan(
         }
         heights[own] = p.y;
     }
+    Some(living_horizon::paths::Ground { origin, heights })
+}
+
+fn ground_plan(
+    game: &Game<'_>,
+    mob: &Mob,
+    id: [i32; 4],
+    loaded_only: bool,
+) -> Option<living_horizon::paths::Plan> {
+    let ground = sample_ground(game, mob, loaded_only)?;
     let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
-    living_horizon::paths::Plan::choose(
-        living_horizon::paths::Ground { origin, heights },
-        mob.dims().0,
-        seed,
-    )
+    living_horizon::paths::Plan::choose(ground, mob.dims().0, seed)
 }
 
 // Copies have no simulation tick. Advance only their visual pose; no world entity is moved.
@@ -1014,6 +1021,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             }
         } else {
             picture.resting = None;
+            // A sleeping visual copy can become an online player between reports.
+            picture.mob.extra.ints[1] = 0;
             true
         };
         if !player.riding {
@@ -1149,55 +1158,9 @@ fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
     }
 }
 
-fn tick_resting(
-    game: &Game<'_>,
-    name: &str,
-    player: &mut FarPlayer,
-    tick: u64,
-    budget: &mut usize,
-) {
-    let Some(resting) = &mut player.resting else {
-        return;
-    };
-    let enabled = living_horizon::offline_life_enabled();
-    let anchor = resting.anchor;
-    let current = player.motion.position;
-    let loaded = game.world.is_loaded_at(
-        anchor[0].floor() as i32,
-        anchor[1].floor() as i32,
-        anchor[2].floor() as i32,
-    ) && game.world.is_loaded_at(
-        current[0].floor() as i32,
-        current[1].floor() as i32,
-        current[2].floor() as i32,
-    );
-    if !enabled && !player.reported_riding {
-        resting.forget_plan();
-        player.motion.snap(anchor);
-        player.mob.extra.passenger = true;
-        return;
-    }
-    player.mob.extra.passenger = player.reported_riding;
-    if !enabled || !loaded || player.reported_riding {
-        resting.forget_plan();
-        player
-            .motion
-            .report(current, player.motion.head_yaw, 0., false);
-        return;
-    }
-    if resting.needs_plan(tick) && *budget > 0 {
-        *budget -= 1;
-        let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
-        let mut at_anchor = player.mob.clone();
-        at_anchor.position = horizon_core::geometry::Vec3::new(anchor[0], anchor[1], anchor[2]);
-        resting.set_plan(ground_plan(game, &at_anchor, id, true), tick);
-    }
-    let (next, yaw, seated) =
-        resting
-            .next(current, tick)
-            .unwrap_or((current, player.motion.head_yaw, false));
-    let (width, height, _) = player.mob.dims();
-    let safe = living_horizon::resting::safe_step(
+fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
+    let (width, height, _) = mob.dims();
+    living_horizon::resting::safe_step(
         |at, check| {
             use living_horizon::resting::Check;
             if !game.world.is_loaded_at(at[0], at[1], at[2]) {
@@ -1233,7 +1196,215 @@ fn tick_resting(
         next,
         width,
         height,
+    )
+}
+
+/// A visible and unoccupied bed head in loaded terrain.
+fn available_bed(game: &Game<'_>, head: [i32; 3]) -> Option<(i32, f64)> {
+    if !game.world.is_loaded_at(head[0], head[1], head[2]) {
+        return None;
+    }
+    let state = game.world.block(head[0], head[1], head[2]);
+    let facts = game.res.facts().get(state);
+    if !facts.name.ends_with("_bed") {
+        return None;
+    }
+    let props = &game.pack.assets.registry.state(state)?.properties;
+    if props.get("part").map(String::as_str) != Some("head")
+        || props.get("occupied").map(String::as_str) == Some("true")
+    {
+        return None;
+    }
+    if game.mobs.iter().any(|m| {
+        m.extra.ints[1] != 0
+            && m.position.x.floor() as i32 == head[0]
+            && m.position.y.floor() as i32 == head[1]
+            && m.position.z.floor() as i32 == head[2]
+    }) {
+        return None;
+    }
+    let facing =
+        horizon_client::mobs::villager::bed_facing_code(props.get("facing").map(String::as_str));
+    let top = game.block_collision_shape(head).bounds()?.max_position().y;
+    Some((facing, top))
+}
+
+fn find_bed(
+    game: &Game<'_>,
+    mob: &Mob,
+    claimed: &HashSet<[i32; 3]>,
+) -> Option<living_horizon::resting::BedJourney> {
+    let ground = sample_ground(game, mob, true)?;
+    let [x, y, z] = [
+        mob.position.x.floor() as i32,
+        mob.position.y.floor() as i32,
+        mob.position.z.floor() as i32,
+    ];
+    let mut candidates = Vec::new();
+    for dx in -8i32..=8 {
+        for dz in -8i32..=8 {
+            for dy in -4i32..=4 {
+                let head = [x + dx, y + dy, z + dz];
+                if claimed.contains(&head) {
+                    continue;
+                }
+                if let Some((facing, _)) = available_bed(game, head) {
+                    candidates.push((dx * dx + dy * dy + dz * dz, head, facing));
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, head, facing) in candidates {
+        if let Some(route) = ground.route_adjacent(
+            [mob.position.x, mob.position.y, mob.position.z],
+            head,
+            mob.dims().0,
+        ) {
+            return Some(living_horizon::resting::BedJourney {
+                head,
+                facing,
+                route,
+                cursor: 0,
+                sleeping: false,
+            });
+        }
+    }
+    None
+}
+
+fn tick_resting(
+    game: &Game<'_>,
+    name: &str,
+    player: &mut FarPlayer,
+    tick: u64,
+    budget: &mut usize,
+    claimed: &mut HashSet<[i32; 3]>,
+) {
+    let Some(resting) = &mut player.resting else {
+        return;
+    };
+    let enabled = living_horizon::offline_life_enabled();
+    let anchor = resting.anchor;
+    let mut current = player.motion.position;
+    let loaded = game.world.is_loaded_at(
+        anchor[0].floor() as i32,
+        anchor[1].floor() as i32,
+        anchor[2].floor() as i32,
+    ) && game.world.is_loaded_at(
+        current[0].floor() as i32,
+        current[1].floor() as i32,
+        current[2].floor() as i32,
     );
+    let night = (12542..=23459).contains(&game.world.day_time.rem_euclid(24000));
+    let valid_bed = resting
+        .bed
+        .as_ref()
+        .is_some_and(|bed| available_bed(game, bed.head).is_some());
+    if !enabled || !loaded || player.reported_riding || !night || !valid_bed {
+        if let Some(bed) = resting.bed.take() {
+            claimed.remove(&bed.head);
+            if bed.sleeping {
+                if let Some(&stand) = bed.route.last() {
+                    if safe_resting_step(game, &player.mob, stand) {
+                        player.motion.snap(stand);
+                        current = stand;
+                    }
+                }
+            }
+        }
+        player.mob.extra.ints[1] = 0;
+    }
+    if !enabled && !player.reported_riding {
+        resting.forget_plan();
+        player.motion.snap(anchor);
+        player.mob.extra.passenger = true;
+        return;
+    }
+    player.mob.extra.passenger = player.reported_riding;
+    if !enabled || !loaded || player.reported_riding {
+        resting.forget_plan();
+        player
+            .motion
+            .report(current, player.motion.head_yaw, 0., false);
+        return;
+    }
+    if night && resting.bed.is_none() && tick >= resting.bed_retry && *budget > 0 {
+        *budget -= 1;
+        let mut here = player.mob.clone();
+        here.position = horizon_core::geometry::Vec3::new(current[0], current[1], current[2]);
+        resting.bed = find_bed(game, &here, claimed);
+        resting.bed_retry = tick.saturating_add(200);
+        if let Some(bed) = &resting.bed {
+            claimed.insert(bed.head);
+        }
+    }
+    if let Some(bed) = &mut resting.bed {
+        player.mob.extra.passenger = false;
+        let Some((facing, top)) = available_bed(game, bed.head) else {
+            return;
+        };
+        if bed.sleeping {
+            player.mob.extra.ints[1] = facing;
+            return;
+        }
+        while bed.cursor < bed.route.len() {
+            let target = bed.route[bed.cursor];
+            let dx = target[0] - current[0];
+            let dz = target[2] - current[2];
+            let distance = dx.hypot(dz);
+            if distance < 0.02 {
+                bed.cursor += 1;
+                continue;
+            }
+            let amount = distance.min(0.11);
+            let next = [
+                current[0] + dx / distance * amount,
+                target[1],
+                current[2] + dz / distance * amount,
+            ];
+            if safe_resting_step(game, &player.mob, next) {
+                let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                player.motion.local_step(next, yaw);
+            } else {
+                claimed.remove(&bed.head);
+                resting.bed = None;
+                resting.bed_retry = tick.saturating_add(200);
+            }
+            return;
+        }
+        let stand = bed.route.last().copied();
+        if stand.is_some_and(|p| safe_resting_step(game, &player.mob, p)) {
+            let head = bed.head;
+            let pos = [
+                f64::from(head[0]) + 0.5,
+                f64::from(head[1]) + top + 0.125,
+                f64::from(head[2]) + 0.5,
+            ];
+            player.motion.snap(pos);
+            player.mob.extra.ints[1] = facing;
+            bed.facing = facing;
+            bed.sleeping = true;
+        }
+        return;
+    }
+    // With no reachable bed the original waits on its feet until the next search.
+    if night {
+        player.motion.local_step(current, player.motion.head_yaw);
+        return;
+    }
+    if resting.needs_plan(tick) && *budget > 0 {
+        *budget -= 1;
+        let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
+        let mut at_anchor = player.mob.clone();
+        at_anchor.position = horizon_core::geometry::Vec3::new(anchor[0], anchor[1], anchor[2]);
+        resting.set_plan(ground_plan(game, &at_anchor, id, true), tick);
+    }
+    let (next, yaw, seated) =
+        resting
+            .next(current, tick)
+            .unwrap_or((current, player.motion.head_yaw, false));
+    let safe = safe_resting_step(game, &player.mob, next);
     if safe {
         player.mob.extra.passenger = seated && game.world.day_time.rem_euclid(24000) < 12000;
         player.motion.local_step(next, yaw);
