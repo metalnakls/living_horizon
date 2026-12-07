@@ -360,6 +360,14 @@ pub fn distant_water(root:&std::path::Path,dimension:&str,remote:bool,x:i32,z:i3
     WATER_QUERY.get()?(root,dimension,remote,x,z)
 }
 
+/// A water surface and biome from the same exact visited column.
+pub type WaterBiomeQuery = fn(&std::path::Path,&str,bool,i32,i32)->Option<(u32,i32,u16)>;
+thread_local! { static WATER_BIOME_QUERY: Cell<Option<WaterBiomeQuery>> = const { Cell::new(None) }; }
+pub fn set_water_biome_query(query:Option<WaterBiomeQuery>) {WATER_BIOME_QUERY.set(query);}
+pub fn distant_water_biome(root:&std::path::Path,dimension:&str,remote:bool,x:i32,z:i32)->Option<(u32,i32,u16)> {
+    WATER_BIOME_QUERY.get()?(root,dimension,remote,x,z)
+}
+
 /// An exposed full-resolution surface supplied by a compatible optional terrain mod.
 pub type SurfaceQuery = fn(&std::path::Path, &str, bool, i32, i32) -> Option<(u32,i32,u16)>;
 thread_local! { static SURFACE_QUERY: Cell<Option<SurfaceQuery>> = const { Cell::new(None) }; }
