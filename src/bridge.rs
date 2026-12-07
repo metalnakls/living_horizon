@@ -121,6 +121,8 @@ struct LongSurvey {
     hearths: Vec<([i32; 3], [i32; 3])>,
     seeking_fish: bool,
     shores: Vec<([i32; 3], [i32; 2], [f64; 3])>,
+    chat_target: Option<[i32; 3]>,
+    chat_spots: Vec<[i32; 3]>,
 }
 
 struct State {
@@ -146,6 +148,7 @@ struct State {
     offline_dirty: bool,
     offline_save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     offline_pages: living_horizon::pages::Pages<living_horizon::protocol::Player>,
+    chats: living_horizon::chat::Book,
     survey_queue: living_horizon::survey::Queue,
     survey_job: Option<LongSurvey>,
 }
@@ -216,6 +219,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 offline_dirty: false,
                 offline_save_job: None,
                 offline_pages: Default::default(),
+                chats: Default::default(),
                 survey_queue: Default::default(),
                 survey_job: None,
             };
@@ -283,7 +287,32 @@ pub(super) fn observe(game: &mut Game<'_>) {
             let start = ((state.tick as usize).wrapping_mul(32)) % count;
             for i in 0..count.min(32) { guard_scan.insert(guard_names[(start + i) % count].clone()); }
         }
-        state.survey_queue.retain(|name| living_horizon::offline_life_enabled()
+        // Pair only nearby available figures. A pair owns both figures during the walk and talk.
+        let night = (12542..=23459).contains(&game.world.day_time.rem_euclid(24000));
+        let chat_positions: HashMap<String,[f64;3]> = state.offline_players.iter().filter_map(|(name,p)| {
+            let resting=p.resting.as_ref()?; let pos=p.motion.position; let viewer=game.player.as_ref()?;
+            let dx=viewer.position.x-pos[0]; let dz=viewer.position.z-pos[2];
+            (living_horizon::offline_life_enabled() && !night && !p.reported_riding && p.guard.is_none() && p.strike.is_none() && p.fishing.is_none() && resting.bed.is_none() && resting.shelter.is_none()
+                && dx*dx+dz*dz < 48.*48. && game.world.is_loaded_at(pos[0].floor() as i32,pos[1].floor() as i32,pos[2].floor() as i32)).then(|| (name.clone(),pos))
+        }).collect();
+        state.chats.retain(state.tick, |name| chat_positions.get(name).copied());
+        let mut names: Vec<_> = chat_positions.keys().cloned().collect(); names.sort_unstable();
+        'callers: for caller in &names {
+            let phase=caller.bytes().fold(0u64,|n,b|n.wrapping_mul(31).wrapping_add(u64::from(b)));
+            if (state.tick+phase)%160 != 0 || ((phase ^ state.tick.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9) >> 32) % 100 >= 8 || state.chats.partner(caller).is_some() { continue; }
+            for listener in &names {
+                if state.chats.begin(caller,listener,&chat_positions,state.tick,400+(phase%400)) {
+                    for n in [caller,listener] {
+                        if let Some(p)=state.offline_players.get_mut(n) {
+                            if let Some(r)=&mut p.resting { r.visit=None; r.warm=None; r.warm_request=false; r.fish_request=false; r.forget_plan(); }
+                            p.mob.extra.passenger=false;
+                        }
+                    }
+                    state.survey_queue.request(caller); break 'callers;
+                }
+            }
+        }
+        state.survey_queue.retain(|name| !state.chats.partner(name).is_some_and(|p| p.listener == name) && living_horizon::offline_life_enabled()
             && state.offline_players.get(name).is_some_and(|p| {
                 let Some(resting) = &p.resting else { return false; };
                 let a = resting.anchor;
@@ -306,8 +335,15 @@ pub(super) fn observe(game: &mut Game<'_>) {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
             tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed, &mut warm_claimed, &mut fish_claimed, &mut fish_effects,
+                state.chats.partner_mut(name), &chat_positions,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
+            if let Some(pair)=state.chats.partner(name) {
+                if pair.arrived.is_some() && player.guard.is_none() && player.strike.is_none() {
+                    let (nod,sway)=living_horizon::chat::pose(state.tick,pair.caller==*name);
+                    player.mob.head_pitch += nod; player.mob.head_yaw += sway;
+                }
+            }
             let watched = gazed.as_ref().is_some_and(|(target, _)| target == name);
             if watched {
                 player.gaze = Some((gazed.as_ref().unwrap().1, state.tick.saturating_add(30)));
@@ -315,8 +351,10 @@ pub(super) fn observe(game: &mut Game<'_>) {
             if !living_horizon::offline_life_enabled() {
                 player.gaze = None;
             }
-            if let Some((eye, until)) = player.gaze.filter(|(_, until)| state.tick < *until) {
-                respond_to_gaze(game, player, eye, watched);
+            let talking = state.chats.partner(name).is_some_and(|pair| pair.listener == *name || pair.arrived.is_some());
+            if let Some((eye, _until)) = player.gaze.filter(|(_, until)| state.tick < *until) {
+                if talking { player.mob.extra.crouching = false; }
+                else { respond_to_gaze(game, player, eye, watched); }
             } else {
                 player.gaze = None;
                 player.mob.extra.crouching = false;
@@ -2222,6 +2260,8 @@ fn tick_resting(
     warm_claimed: &mut HashSet<[i32; 3]>,
     fish_claimed: &mut Vec<[i32; 3]>,
     fish_effects: &mut Vec<FishEffect>,
+    mut chat: Option<&mut living_horizon::chat::Pair>,
+    chat_positions: &HashMap<String,[f64;3]>,
     survey_queue: &mut living_horizon::survey::Queue,
     survey_job: &mut Option<LongSurvey>,
 ) {
@@ -2368,12 +2408,23 @@ fn tick_resting(
         }
     }
     release_strike(&mut player.mob, &mut player.strike);
+    if let Some(pair)=chat.as_deref_mut() {
+        if pair.listener == name {
+            if let Some(other)=chat_positions.get(&pair.caller) {
+                let dx=other[0]-current[0]; let dz=other[2]-current[2]; player.mob.extra.passenger=false;
+                player.motion.local_step(current,(-dx).atan2(dz).to_degrees() as f32);
+            } else { pair.failed=true; }
+            return;
+        }
+    }
+    let chat_target=chat.as_ref().and_then(|pair| chat_positions.get(&pair.listener)).map(|p| [p[0].floor() as i32,p[1].floor() as i32,p[2].floor() as i32]);
     // One active survey shares a fixed column budget across every offline player.
     if survey_queue.next() == Some(name) {
         let invalid = survey_job.as_ref().is_some_and(|job| {
             job.owner != name
                 || job.anchor != anchor
                 || job.night != night
+                || job.chat_target != chat_target
                 || job.seeking_cover != sheltering
                 || job.seeking_warm != (resting.warm_request && evening && !sheltering)
                 || job.seeking_fish != (resting.fish_request && !night && !sheltering && !resting.warm_request)
@@ -2404,6 +2455,8 @@ fn tick_resting(
                     hearths: Vec::new(),
                     seeking_fish: resting.fish_request && !night && !sheltering && !resting.warm_request,
                     shores: Vec::new(),
+                    chat_target,
+                    chat_spots: Vec::new(),
                 });
             }
             if let Some(job) = survey_job.as_mut() {
@@ -2438,6 +2491,10 @@ fn tick_resting(
                                 }
                             }
                         }
+                    }
+                    if let (Some(target),Some(y)) = (job.chat_target,height) {
+                        let dx=f64::from(x-target[0]); let dz=f64::from(z-target[2]); let gap=dx.hypot(dz);
+                        if (1.5..=2.6).contains(&gap) && (y-f64::from(target[1])).abs() <= 1.05 { job.chat_spots.push([x,y.floor() as i32,z]); }
                     }
                     if game.world.is_loaded_at(x, by, z) && job.targets.len() < 4096 {
                         for y in by.saturating_sub(4)..=by.saturating_add(6) {
@@ -2476,7 +2533,7 @@ fn tick_resting(
                             }
                         })
                         .collect();
-                    let normal = if night || (!job.seeking_cover && !job.seeking_warm && !job.seeking_fish) { job.ground.route_to_any(current, &targets) } else { None };
+                    let normal = if job.chat_target.is_none() && (night || (!job.seeking_cover && !job.seeking_warm && !job.seeking_fish)) { job.ground.route_to_any(current, &targets) } else { None };
                     if let Some((index, route)) = normal {
                         let target = targets[index];
                         if night {
@@ -2506,7 +2563,13 @@ fn tick_resting(
                             });
                         }
                     }
-                    if job.seeking_fish && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.chat_target.is_some() {
+                        if let Some(pair)=chat.as_deref_mut() {
+                            if let Some((_,route))=job.ground.route_to_any_cell(current,&job.chat_spots) { pair.route=route; pair.cursor=0; }
+                            else { pair.failed=true; }
+                        }
+                    }
+                    if job.chat_target.is_none() && job.seeking_fish && resting.bed.is_none() && resting.visit.is_none() {
                         let shores: Vec<_> = job.shores.iter().copied().filter(|(spot,side,_)| living_horizon::fishing::available(*spot, fish_claimed) && shore_at(game,*spot,*side).is_some()).collect();
                         let spots: Vec<_> = shores.iter().map(|(spot,_,_)| *spot).collect();
                         if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
@@ -2515,7 +2578,7 @@ fn tick_resting(
                         }
                         resting.fish_request = false;
                     }
-                    if job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.chat_target.is_none() && job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
                         let hearths: Vec<_> = job.hearths.iter().copied().filter(|(spot,at)| !warm_claimed.contains(spot) && game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name)).collect();
                         let spots: Vec<_> = hearths.iter().map(|(spot,_)| *spot).collect();
                         if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
@@ -2525,7 +2588,7 @@ fn tick_resting(
                         }
                         resting.warm_request = false;
                     }
-                    if job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.chat_target.is_none() && job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
                         let covers: Vec<_> = job.covers.iter().copied().filter(|at| covered(game, *at)).collect();
                         if let Some((index, route)) = job.ground.route_to_any_cell(current, &covers) {
                             resting.shelter = Some(living_horizon::resting::ShelterJourney { target: covers[index], route, cursor: 0 });
@@ -2537,6 +2600,23 @@ fn tick_resting(
                 }
             }
         }
+    }
+    if let Some(pair)=chat.as_deref_mut() {
+        let Some(other)=chat_positions.get(&pair.listener) else { pair.failed=true; return };
+        player.mob.extra.passenger=false;
+        if pair.arrived.is_none() {
+            if pair.route.is_empty() { survey_queue.request(name); player.motion.local_step(current,player.motion.head_yaw); return; }
+            while pair.cursor < pair.route.len() {
+                let target=pair.route[pair.cursor]; let dx=target[0]-current[0]; let dz=target[2]-current[2]; let dist=dx.hypot(dz);
+                if dist < 0.02 { pair.cursor+=1; continue; }
+                let amount=dist.min(0.11); let next=[current[0]+dx/dist*amount,target[1],current[2]+dz/dist*amount];
+                if within_roam(next,anchor) && safe_resting_step(game,&player.mob,next) { player.motion.local_step(next,(-dx).atan2(dz).to_degrees() as f32); }
+                else { pair.failed=true; }
+                return;
+            }
+            pair.arrived=Some(tick);
+        }
+        let dx=other[0]-current[0]; let dz=other[2]-current[2]; player.motion.local_step(current,(-dx).atan2(dz).to_degrees() as f32); return;
     }
     if night && resting.bed.is_none() && tick >= resting.bed_retry && *budget > 0 {
         *budget -= 1;
