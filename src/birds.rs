@@ -21,6 +21,15 @@ struct Flyer {
     phase: f64,
     span: f32,
 }
+struct LeavingBird {
+    position: [f64; 3],
+    velocity: [f64; 3],
+    yaw: f32,
+}
+struct Departure {
+    age: u32,
+    birds: Vec<LeavingBird>,
+}
 struct Flock {
     species: Species,
     center: [f64; 3],
@@ -29,6 +38,7 @@ struct Flock {
     age: u32,
     life: u32,
     birds: Vec<Flyer>,
+    departure: Option<Departure>,
 }
 struct Random(u64);
 impl Random {
@@ -65,15 +75,58 @@ impl Sky {
             flocks: Vec::new(),
         }
     }
-    pub fn tick(&mut self, viewer: [f64; 3], sea: f64, clear_day: bool, reach: f64) {
+    pub fn tick(&mut self, viewer: [f64; 3], sea: f64, day: bool, raining: bool, reach: f64) {
         let reach = reach.max(100.0);
         for f in &mut self.flocks {
             f.age += 1;
+            if let Some(departure) = &mut f.departure {
+                departure.age += 1;
+                for bird in &mut departure.birds {
+                    bird.velocity[0] *= 1.02;
+                    bird.velocity[2] *= 1.02;
+                    for i in 0..3 {
+                        bird.position[i] += bird.velocity[i];
+                    }
+                }
+                continue;
+            }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
+            if f.age >= f.life || (raining && f.age > 200) {
+                let positions: Vec<_> = f
+                    .birds
+                    .iter()
+                    .map(|bird| flight_position(f, bird))
+                    .collect();
+                let n = positions.len() as f64;
+                let cx = positions.iter().map(|p| p[0]).sum::<f64>() / n;
+                let cz = positions.iter().map(|p| p[2]).sum::<f64>() / n;
+                let birds = positions
+                    .into_iter()
+                    .map(|position| {
+                        let dx = position[0] - cx;
+                        let dz = position[2] - cz;
+                        let angle = if dx.hypot(dz) < 0.5 {
+                            self.random.unit() * TAU
+                        } else {
+                            dx.atan2(dz) + self.random.gaussian() * 0.8
+                        };
+                        let speed = 0.18 + self.random.unit() * 0.12;
+                        let (sin, cos) = angle.sin_cos();
+                        let velocity = [sin * speed, 0.06 + self.random.unit() * 0.08, cos * speed];
+                        let yaw = (-velocity[0]).atan2(velocity[2]).to_degrees() as f32;
+                        LeavingBird {
+                            position,
+                            velocity,
+                            yaw,
+                        }
+                    })
+                    .collect();
+                f.departure = Some(Departure { age: 0, birds });
+            }
         }
         self.flocks
-            .retain(|f| f.age < f.life && (clear_day || f.age <= 200));
+            .retain(|f| f.departure.as_ref().is_none_or(|d| d.age < 120));
         for (i, species) in [Species::Starling, Species::Goose].into_iter().enumerate() {
             self.cooldown[i] = self.cooldown[i].saturating_sub(1);
             if self.cooldown[i] != 0 {
@@ -85,7 +138,15 @@ impl Sky {
                 (2, 500)
             };
             self.cooldown[i] = pace / 2 + self.random.integer(pace);
-            if !clear_day || self.flocks.iter().filter(|f| f.species == species).count() >= limit {
+            if !day
+                || raining
+                || self
+                    .flocks
+                    .iter()
+                    .filter(|f| f.species == species && f.departure.is_none())
+                    .count()
+                    >= limit
+            {
                 continue;
             }
             let r = &mut self.random;
@@ -158,35 +219,44 @@ impl Sky {
                 age: 0,
                 life: (2.0 * half / speed) as u32,
                 birds,
+                departure: None,
             });
         }
     }
     pub fn birds(&self) -> impl Iterator<Item = Bird> + '_ {
         self.flocks.iter().flat_map(|f| {
-            f.birds.iter().map(move |b| {
-                let (s, c) = f64::from(f.yaw).to_radians().sin_cos();
+            f.birds.iter().enumerate().map(move |(i, b)| {
                 let t = f64::from(f.age);
-                let glide = f.species == Species::Starling
+                let glide = f.departure.is_none()
+                    && f.species == Species::Starling
                     && ((f.age + (b.phase * 40.0) as u32) / 30) % 3 == 2;
                 let wing = if glide {
-                    0.0
+                    8.0
                 } else {
-                    (t * if f.species == Species::Goose {
+                    5.0 + (t * if f.species == Species::Goose {
                         0.32
                     } else {
                         0.8
                     } + b.phase)
                         .sin() as f32
-                        * 35.0
+                        * 38.0
+                };
+                let (position, yaw, scale) = match &f.departure {
+                    Some(d) => (
+                        d.birds[i].position,
+                        d.birds[i].yaw,
+                        if d.age < 40 {
+                            1.0
+                        } else {
+                            (1.0 - (d.age - 40) as f32 / 80.0).max(0.0)
+                        },
+                    ),
+                    None => (flight_position(f, b), f.yaw, 1.0),
                 };
                 Bird {
-                    position: [
-                        f.center[0] + s * b.back + c * b.side,
-                        f.center[1] + b.rise + 0.4 * (t * 0.07 + b.phase).sin(),
-                        f.center[2] - c * b.back + s * b.side,
-                    ],
-                    yaw: f.yaw,
-                    span: b.span,
+                    position,
+                    yaw,
+                    span: b.span * scale,
                     wing,
                     species: f.species,
                 }
@@ -194,6 +264,15 @@ impl Sky {
         })
     }
 }
+fn flight_position(f: &Flock, b: &Flyer) -> [f64; 3] {
+    let (s, c) = f64::from(f.yaw).to_radians().sin_cos();
+    [
+        f.center[0] + s * b.back + c * b.side,
+        f.center[1] + b.rise + 0.4 * (f64::from(f.age) * 0.07 + b.phase).sin(),
+        f.center[2] - c * b.back + s * b.side,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,11 +280,11 @@ mod tests {
     fn flocks_are_bounded_and_do_not_spawn_in_bad_weather() {
         let mut sky = Sky::new(1);
         for _ in 0..3000 {
-            sky.tick([0., 80., 0.], 63., false, 800.);
+            sky.tick([0., 80., 0.], 63., true, true, 800.);
         }
         assert_eq!(sky.birds().count(), 0);
         for _ in 0..3000 {
-            sky.tick([0., 80., 0.], 63., true, 800.);
+            sky.tick([0., 80., 0.], 63., true, false, 800.);
         }
         assert!(
             sky.flocks
@@ -224,13 +303,50 @@ mod tests {
         assert!(sky.birds().count() > 0);
     }
     #[test]
+    fn rain_scatters_then_shrinks_birds_without_abrupt_removal() {
+        let mut sky = Sky::new(1);
+        while !sky.flocks.iter().any(|f| f.age > 200) {
+            sky.tick([0., 80., 0.], 63., true, false, 800.);
+        }
+        sky.flocks.retain(|f| f.age > 200);
+        let before: Vec<_> = sky.birds().collect();
+        sky.tick([0., 80., 0.], 63., true, true, 800.);
+        let start: Vec<_> = sky.birds().collect();
+        assert_eq!(before.len(), start.len());
+        assert!(sky.flocks.iter().all(|f| f.departure.is_some()));
+        for _ in 0..80 {
+            sky.tick([0., 80., 0.], 63., true, true, 800.);
+        }
+        let fading: Vec<_> = sky.birds().collect();
+        assert_eq!(start.len(), fading.len());
+        assert!(
+            fading
+                .iter()
+                .zip(&start)
+                .all(|(a, b)| a.span < b.span && a.position != b.position)
+        );
+        for _ in 0..40 {
+            sky.tick([0., 80., 0.], 63., true, true, 800.);
+        }
+        assert_eq!(sky.birds().count(), 0);
+    }
+    #[test]
+    fn night_does_not_remove_existing_clear_weather_flocks() {
+        let mut sky = Sky::new(1);
+        while !sky.flocks.iter().any(|f| f.age > 200) {
+            sky.tick([0., 80., 0.], 63., true, false, 800.);
+        }
+        sky.tick([0., 80., 0.], 63., false, false, 800.);
+        assert!(sky.flocks.iter().all(|f| f.departure.is_none()));
+    }
+    #[test]
     fn birds_move_and_remain_finite() {
         let mut sky = Sky::new(5);
         for _ in 0..1500 {
-            sky.tick([0., 80., 0.], 63., true, 200.);
+            sky.tick([0., 80., 0.], 63., true, false, 200.);
         }
         let before = sky.birds().next().unwrap();
-        sky.tick([0., 80., 0.], 63., true, 200.);
+        sky.tick([0., 80., 0.], 63., true, false, 200.);
         let after = sky.birds().next().unwrap();
         assert_ne!(before.position, after.position);
         assert!(after.position.iter().all(|n| n.is_finite()));

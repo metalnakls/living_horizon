@@ -137,11 +137,12 @@ pub(super) fn observe(game: &mut Game<'_>) {
         state.tick += 1;
         if state.world.1 == "minecraft:overworld" {
             let day = game.world.day_time.rem_euclid(24000);
-            let clear = day < 12000 && game.weather_levels(1.0).0 <= 0.2;
+            let raining = game.weather_levels(1.0).0 > 0.2;
             state.sky.tick(
                 [viewer.x, viewer.y, viewer.z],
                 f64::from(game.dim.sea_level()),
-                clear,
+                day < 12000,
+                raining,
                 800.0,
             );
         }
