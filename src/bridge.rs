@@ -56,6 +56,7 @@ struct State {
     had_revision: bool,
     save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     tick: u64,
+    sky: living_horizon::birds::Sky,
     last_player_news: Option<u64>,
     path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
@@ -117,6 +118,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 save_job: None,
                 world,
                 tick: 0,
+                sky: living_horizon::birds::Sky::new(seed as u64),
                 last_player_news: None,
                 path_retry: HashMap::new(),
                 memories: Memories::new(2048),
@@ -133,6 +135,16 @@ pub(super) fn observe(game: &mut Game<'_>) {
         let state = state.as_mut().unwrap();
         update_shared(game, state);
         state.tick += 1;
+        if state.world.1 == "minecraft:overworld" {
+            let day = game.world.day_time.rem_euclid(24000);
+            let clear = day < 12000 && game.weather_levels(1.0).0 <= 0.2;
+            state.sky.tick(
+                [viewer.x, viewer.y, viewer.z],
+                f64::from(game.dim.sea_level()),
+                clear,
+                800.0,
+            );
+        }
         if state.tick % 6000 == 0 {
             persist(state, false);
         }
@@ -1313,6 +1325,164 @@ fn draw_player_carts(
     }
 }
 
+// The original 3D flock models are boxes coloured by role. A white atlas
+// sample supplies their solid colour without introducing a texture dependency.
+fn bird_box(name: &str, lo: [f32; 3], hi: [f32; 3]) -> horizon_client::mobs::Part {
+    use horizon_client::mobs::{Part, Polygon};
+    let [x, y, z] = lo;
+    let [a, b, c] = hi;
+    let faces = [
+        ([0., 0., -1.], [[x, y, z], [x, b, z], [a, b, z], [a, y, z]]),
+        ([0., 0., 1.], [[a, y, c], [a, b, c], [x, b, c], [x, y, c]]),
+        ([-1., 0., 0.], [[x, y, c], [x, b, c], [x, b, z], [x, y, z]]),
+        ([1., 0., 0.], [[a, y, z], [a, b, z], [a, b, c], [a, y, c]]),
+        ([0., 1., 0.], [[x, b, z], [x, b, c], [a, b, c], [a, b, z]]),
+        ([0., -1., 0.], [[x, y, c], [x, y, z], [a, y, z], [a, y, c]]),
+    ];
+    Part {
+        name: name.into(),
+        pose: [0., 0., 0., 0., 0., 0., 1., 1., 1.],
+        polygons: faces
+            .into_iter()
+            .map(|(normal, points)| Polygon {
+                normal,
+                vertices: points.map(|p| [p[0], p[1], p[2], 0., 0.]),
+                cull_back: false,
+            })
+            .collect(),
+        children: Vec::new(),
+    }
+}
+struct BirdModel {
+    body: Vec<(horizon_client::mobs::Part, u32)>,
+    wings: Vec<(horizon_client::mobs::Part, f32, f32, u32)>,
+    hinge: f32,
+}
+fn bird_model(goose: bool) -> BirdModel {
+    let body = if goose {
+        vec![
+            ([-2.5, -2., -5.], [2.5, 2., 5.], 0x7d6f5eu32),
+            ([-2.25, -2.4, -3.], [2.25, -1.6, 4.5], 0xcfc4b2),
+            ([-0.9, -0.5, 5.], [0.9, 1., 9.5], 0x151515),
+            ([-1.1, -0.4, 9.5], [1.1, 1.6, 12.], 0x151515),
+        ]
+    } else {
+        vec![
+            ([-1.5, -1.25, -3.], [1.5, 1.25, 3.], 0x2b2d36u32),
+            ([-1.25, -0.5, 2.5], [1.25, 1.75, 5.], 0x262730),
+            ([-0.35, 0.1, 5.], [0.35, 0.7, 6.75], 0xd8b03c),
+            ([-1.1, -0.4, -6.], [1.1, 0.3, -3.], 0x23242c),
+        ]
+    };
+    let body = body
+        .into_iter()
+        .enumerate()
+        .map(|(i, (lo, hi, rgb))| (bird_box(&format!("bird_body_{i}"), lo, hi), rgb))
+        .collect();
+    let (hinge, tip, edge, wing, tip_color) = if goose {
+        (2.5, 8., 12., 0x6e604fu32, 0x2e2a26u32)
+    } else {
+        (1.5, 5., 8., 0x30323cu32, 0x1e1f26u32)
+    };
+    let mut wings = Vec::new();
+    for side in [-1.0f32, 1.0] {
+        for (index, (inner, outer, rgb)) in [(hinge, tip, wing), (tip, edge, tip_color)]
+            .into_iter()
+            .enumerate()
+        {
+            let (lo, hi) = if side > 0.0 {
+                ([inner, -0.3, -1.5], [outer, 0.3, 2.])
+            } else {
+                ([-outer, -0.3, -1.5], [-inner, 0.3, 2.])
+            };
+            wings.push((
+                bird_box(&format!("wing_{side}_{index}"), lo, hi),
+                side,
+                if index == 1 { tip } else { 0.0 },
+                rgb,
+            ));
+        }
+    }
+    BirdModel { body, wings, hinge }
+}
+thread_local! { static BIRD_MODELS: [BirdModel; 2] = [bird_model(false),bird_model(true)]; }
+fn draw_birds(
+    game: &Game<'_>,
+    state: &State,
+    camera: glam::DVec3,
+    out: &mut Vec<horizon_client::mesher::Vertex>,
+) {
+    use horizon_client::mobs::anim::Poses;
+    use living_horizon::birds::Species;
+    let Some(rect) = game.gui.atlas.sprites.get("horizon/white") else {
+        return;
+    };
+    let u = (rect.u0 + rect.u1) * 0.5;
+    let v = (rect.v0 + rect.v1) * 0.5;
+    let uv = [u, v, u, v];
+    let mut poses = Poses::pooled();
+    BIRD_MODELS.with(|models| {
+        for bird in state.sky.birds() {
+            let p = glam::DVec3::from_array(bird.position) - camera;
+            if p.length_squared() > 800.0 * 800.0 {
+                continue;
+            }
+            let model = &models[usize::from(bird.species == Species::Goose)];
+            let base = glam::Mat4::from_translation(p.as_vec3())
+                * glam::Mat4::from_rotation_y((-bird.yaw).to_radians())
+                * glam::Mat4::from_scale(glam::Vec3::splat(bird.span));
+            let start = out.len();
+            let posed = game.posed_vertices();
+            game.mark_entity(start, "livinghorizon:bird");
+            let color = |rgb: u32| {
+                0xff000000 | ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+            };
+            for (part, rgb) in &model.body {
+                poses.reset(part);
+                horizon_client::mobs::render::draw(
+                    part,
+                    base,
+                    &poses,
+                    uv,
+                    color(*rgb),
+                    240,
+                    0,
+                    out,
+                );
+            }
+            for (part, side, tip, rgb) in &model.wings {
+                poses.reset(part);
+                let rotate = |at: f32, angle: f32| {
+                    glam::Mat4::from_translation(glam::Vec3::new(at / 16., 0., 0.))
+                        * glam::Mat4::from_rotation_z(angle)
+                        * glam::Mat4::from_translation(glam::Vec3::new(-at / 16., 0., 0.))
+                };
+                let wing = base
+                    * rotate(side * model.hinge, side * bird.wing.to_radians())
+                    * rotate(
+                        side * tip,
+                        if *tip > 0.0 {
+                            side * bird.wing.to_radians() * 0.5
+                        } else {
+                            0.0
+                        },
+                    );
+                horizon_client::mobs::render::draw(
+                    part,
+                    wing,
+                    &poses,
+                    uv,
+                    color(*rgb),
+                    240,
+                    0,
+                    out,
+                );
+            }
+            game.lit_posed_entity(start..out.len(), posed);
+        }
+    });
+}
+
 pub(super) fn draw(
     game: &Game<'_>,
     camera: glam::DVec3,
@@ -1429,6 +1599,7 @@ pub(super) fn draw(
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        draw_birds(game, state, camera, out);
         draw_boats(game, state, camera, alpha, active, out);
         draw_player_carts(game, state, camera, alpha, active, out);
         let live_names: HashSet<_> = game
