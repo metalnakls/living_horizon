@@ -71,6 +71,44 @@ pub fn safe_step(
     true
 }
 
+/// Blocks the original offline-player activity can stop to look at.
+pub fn interesting(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("minecraft:").unwrap_or(name),
+        "chest"
+            | "trapped_chest"
+            | "barrel"
+            | "ender_chest"
+            | "crafting_table"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "anvil"
+            | "enchanting_table"
+            | "composter"
+            | "lectern"
+            | "cartography_table"
+            | "brewing_stand"
+            | "cauldron"
+            | "fletching_table"
+            | "grindstone"
+            | "loom"
+            | "smithing_table"
+            | "stonecutter"
+            | "jukebox"
+            | "bell"
+    )
+}
+
+#[derive(Clone)]
+pub struct Visit {
+    pub target: [i32; 3],
+    pub block: String,
+    pub route: Vec<[f64; 3]>,
+    pub cursor: usize,
+    pub until: u64,
+}
+
 #[derive(Clone)]
 pub struct BedJourney {
     pub head: [i32; 3],
@@ -85,6 +123,8 @@ pub struct Resting {
     pub anchor: [f64; 3],
     pub bed: Option<BedJourney>,
     pub bed_retry: u64,
+    pub visit: Option<Visit>,
+    pub visit_retry: u64,
     plan: Option<Plan>,
     started: u64,
     checked: u64,
@@ -96,6 +136,8 @@ impl Resting {
             anchor,
             bed: None,
             bed_retry: 0,
+            visit: None,
+            visit_retry: 0,
             plan: None,
             started: 0,
             checked: 0,
@@ -109,6 +151,8 @@ impl Resting {
             self.anchor = anchor;
             self.bed = None;
             self.bed_retry = 0;
+            self.visit = None;
+            self.visit_retry = 0;
             self.plan = None;
             self.retry = 0;
         }
@@ -152,6 +196,13 @@ impl Resting {
 mod tests {
     use super::*;
     use crate::paths::Ground;
+    #[test]
+    fn recognizes_the_original_workstation_set() {
+        assert!(interesting("minecraft:crafting_table"));
+        assert!(interesting("minecraft:bell"));
+        assert!(!interesting("minecraft:campfire"));
+        assert!(!interesting("minecraft:stone"));
+    }
     #[test]
     fn checks_live_obstacles_floor_and_unloaded_cells() {
         let check = |wall: bool, floor: bool, loaded: bool| {

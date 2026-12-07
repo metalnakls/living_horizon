@@ -1273,6 +1273,55 @@ fn find_bed(
     None
 }
 
+fn find_visit(game: &Game<'_>, mob: &Mob, seed: u64) -> Option<living_horizon::resting::Visit> {
+    let ground = sample_ground(game, mob, true)?;
+    let [x, y, z] = [
+        mob.position.x.floor() as i32,
+        mob.position.y.floor() as i32,
+        mob.position.z.floor() as i32,
+    ];
+    let mut sights = Vec::new();
+    for dx in -8i32..=8 {
+        for dz in -8i32..=8 {
+            for dy in -4i32..=4 {
+                let at = [x + dx, y + dy, z + dz];
+                if !game.world.is_loaded_at(at[0], at[1], at[2]) {
+                    continue;
+                }
+                let block = &game
+                    .res
+                    .facts()
+                    .get(game.world.block(at[0], at[1], at[2]))
+                    .name;
+                if living_horizon::resting::interesting(block) {
+                    sights.push((at, block.to_string()));
+                }
+            }
+        }
+    }
+    if sights.is_empty() {
+        return None;
+    }
+    let offset = seed as usize % sights.len();
+    for i in 0..sights.len() {
+        let (target, block) = &sights[(i + offset) % sights.len()];
+        if let Some(route) = ground.route_adjacent(
+            [mob.position.x, mob.position.y, mob.position.z],
+            *target,
+            mob.dims().0,
+        ) {
+            return Some(living_horizon::resting::Visit {
+                target: *target,
+                block: block.clone(),
+                route,
+                cursor: 0,
+                until: 0,
+            });
+        }
+    }
+    None
+}
+
 fn tick_resting(
     game: &Game<'_>,
     name: &str,
@@ -1314,6 +1363,9 @@ fn tick_resting(
             }
         }
         player.mob.extra.ints[1] = 0;
+    }
+    if !enabled || !loaded || player.reported_riding || night {
+        resting.visit = None;
     }
     if !enabled && !player.reported_riding {
         resting.forget_plan();
@@ -1391,6 +1443,77 @@ fn tick_resting(
     // With no reachable bed the original waits on its feet until the next search.
     if night {
         player.motion.local_step(current, player.motion.head_yaw);
+        return;
+    }
+    let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
+    let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
+    if resting.visit.is_none() && tick >= resting.visit_retry {
+        // The source chooses looking at a workstation in nine of one hundred idle rolls.
+        resting.visit_retry = tick.saturating_add(160);
+        let mut roll = seed ^ tick.wrapping_mul(0x9e3779b97f4a7c15);
+        roll ^= roll >> 30;
+        roll = roll.wrapping_mul(0xbf58476d1ce4e5b9);
+        roll ^= roll >> 27;
+        roll = roll.wrapping_mul(0x94d049bb133111eb);
+        roll ^= roll >> 31;
+        if roll % 100 < 9 && *budget > 0 {
+            *budget -= 1;
+            let mut here = player.mob.clone();
+            here.position = horizon_core::geometry::Vec3::new(current[0], current[1], current[2]);
+            resting.visit = find_visit(game, &here, roll);
+        }
+    }
+    if let Some(visit) = &mut resting.visit {
+        let [x, y, z] = visit.target;
+        let valid = game.world.is_loaded_at(x, y, z)
+            && game
+                .res
+                .facts()
+                .get(game.world.block(x, y, z))
+                .name
+                .as_ref()
+                == visit.block.as_str();
+        if !valid {
+            resting.visit = None;
+            return;
+        }
+        while visit.cursor < visit.route.len() {
+            let target = visit.route[visit.cursor];
+            let dx = target[0] - current[0];
+            let dz = target[2] - current[2];
+            let distance = dx.hypot(dz);
+            if distance < 0.02 {
+                visit.cursor += 1;
+                continue;
+            }
+            let amount = distance.min(0.11);
+            let next = [
+                current[0] + dx / distance * amount,
+                target[1],
+                current[2] + dz / distance * amount,
+            ];
+            if safe_resting_step(game, &player.mob, next) {
+                player
+                    .motion
+                    .local_step(next, (-dx).atan2(dz).to_degrees() as f32);
+            } else {
+                resting.visit = None;
+            }
+            return;
+        }
+        if visit.until == 0 {
+            visit.until = tick.saturating_add(100 + seed % 140);
+        }
+        if tick >= visit.until {
+            resting.visit = None;
+            return;
+        }
+        let dx = f64::from(x) + 0.5 - current[0];
+        let dz = f64::from(z) + 0.5 - current[2];
+        player.mob.extra.passenger = false;
+        player
+            .motion
+            .local_step(current, (-dx).atan2(dz).to_degrees() as f32);
         return;
     }
     if resting.needs_plan(tick) && *budget > 0 {
