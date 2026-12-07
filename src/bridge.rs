@@ -679,7 +679,7 @@ fn ghost_ground(game:&Game<'_>,x:i32,z:i32,hint:f64)->Option<f64> {
         for by in (lowest..top).rev() {if !game.world.is_loaded_at(x,by,z) {return None;}let facts=game.res.facts().get(game.world.block(x,by,z));if facts.fluid!=horizon_items::blocks::Fluid::None{return None;}if game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref()){continue;}if let Some(bounds)=game.block_collision_shape([x,by,z]).bounds(){return Some(f64::from(by)+bounds.max_position().y);}}
         return None;
     }
-    let (state,top)=living_horizon::distant_ground(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),x,z,hint,2)?;let facts=game.res.facts().get(horizon_world::registry::BlockStateId(state));
+    let (state,top)=living_horizon::distant_surface(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),x,z)?;let facts=game.res.facts().get(horizon_world::registry::BlockStateId(state));
     (facts.full_collision && facts.fluid==horizon_items::blocks::Fluid::None && !game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref())).then_some(f64::from(top))
 }
 fn ghost_sight(game:&Game<'_>,eye:[f64;3],point:[f64;3])->bool {
