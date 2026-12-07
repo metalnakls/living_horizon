@@ -20,6 +20,7 @@ struct FarPlayer {
     mob: Mob,
     light: u32,
     motion: living_horizon::player_motion::Motion,
+    textures: Option<horizon_client::skins::Textures>,
 }
 
 struct State {
@@ -51,12 +52,17 @@ pub(super) fn clear() {
     living_horizon::clear_reports();
 }
 
-pub(super) fn observe(game: &Game<'_>) {
+pub(super) fn observe(game: &mut Game<'_>) {
     if game.pending_save.is_some() {
         clear();
         return;
     }
-    let Some(player) = game.player.as_ref().filter(|_| game.title.is_none()) else {
+    let Some(viewer) = game
+        .player
+        .as_ref()
+        .filter(|_| game.title.is_none())
+        .map(|player| player.position)
+    else {
         clear();
         return;
     };
@@ -106,19 +112,20 @@ pub(super) fn observe(game: &Game<'_>) {
             .filter_map(|mob| game.persist.uuids.get(&mob.id).copied())
             .collect();
         for (id, picture) in state.memories.distant_mut(&live) {
-            idle(picture, *id, state.tick, player.position, game.view_scale());
+            idle(picture, *id, state.tick, viewer, game.view_scale());
         }
         for (id, picture) in &mut state.shared {
             if !live.contains(id) {
-                idle(picture, *id, state.tick, player.position, game.view_scale());
+                idle(picture, *id, state.tick, viewer, game.view_scale());
             }
         }
-        for player in state
+        for (name, player) in state
             .online_players
-            .values_mut()
-            .chain(state.offline_players.values_mut())
+            .iter_mut()
+            .chain(state.offline_players.iter_mut())
         {
             animate_player(player);
+            resolve_skin(game, name, player);
         }
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
@@ -196,8 +203,8 @@ pub(super) fn observe(game: &Game<'_>) {
             .collect();
         state.memories.update(state.tick, observations, |picture| {
             let p = picture.mob.position;
-            let dx = p.x - player.position.x;
-            let dz = p.z - player.position.z;
+            let dx = p.x - viewer.x;
+            let dz = p.z - viewer.z;
             dx * dx + dz * dz < 48.0 * 48.0
                 && game.world.is_loaded_at(
                     p.x.floor() as i32,
@@ -732,19 +739,38 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 mob,
                 light: 240,
                 motion,
+                textures: None,
             }
         });
+        if let Some(look) = &player.look {
+            if look.textures.is_none() {
+                picture.mob.skin = None;
+                picture.mob.slim = false;
+                picture.mob.cape = None;
+            }
+            picture.textures = look.textures.as_ref().map(|value| {
+                let signature = if look.signature.is_some() {
+                    horizon_client::skins::Signature::Signed
+                } else {
+                    horizon_client::skins::Signature::Unsigned
+                };
+                horizon_client::skins::unpack_known(value, signature)
+            });
+        }
         picture
             .motion
             .report(player.position, player.yaw, player.pitch, player.gliding);
         // Retain a skin already observed after its live player leaves tracking range.
-        if let Some(skin) = game
+        if let Some(live) = game
             .mobs
             .iter()
             .find(|m| game.remote_player_name(m.id) == Some(player.name.as_str()))
-            .and_then(|m| m.skin.clone())
         {
-            picture.mob.skin = Some(skin);
+            if let Some(skin) = &live.skin {
+                picture.mob.skin = Some(skin.clone());
+                picture.mob.slim = live.slim;
+                picture.mob.cape = live.cape.clone();
+            }
         }
         pictures.insert(player.name, picture);
     }
@@ -752,6 +778,34 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
         state.offline_players = pictures;
     } else {
         state.online_players = pictures;
+    }
+}
+
+// Use the game's existing domain-checked skin downloader and atlas lifecycle.
+fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
+    let Some(textures) = player.textures.as_ref() else {
+        return;
+    };
+    let skin = {
+        let mut downloads = game.skin_downloads.borrow_mut();
+        horizon_client::skins::lookup(textures, true, |kind, url| downloads.state(kind, url))
+    };
+    let Some(skin) = skin else { return };
+    let uuid = horizon_protocol::crypto::offline_uuid(name);
+    let (ready, slim) = game.drawn_skin(uuid, (skin.clone(), textures.slim));
+    if ready == skin {
+        player.mob.skin = Some(ready);
+        player.mob.slim = slim;
+    }
+    if let Some(cape) = horizon_client::skins::cape(textures) {
+        if game.gui.atlas.sprites.contains_key(&cape) {
+            game.skin_downloads.borrow_mut().drawn(&cape);
+            player.mob.cape = Some(cape);
+        } else {
+            game.skin_downloads.borrow_mut().again(&cape);
+        }
+    } else {
+        player.mob.cape = None;
     }
 }
 
