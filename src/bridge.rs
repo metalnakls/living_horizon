@@ -181,7 +181,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
             return;
         }
         for mob in &game.mobs {
-            if (mob.health <= 0.0 || mob.is_invisible() || mob.kind.category == "monster")
+            if (mob.health <= 0.0 || mob.is_invisible())
                 && let Some(id) = game.persist.uuids.get(&mob.id)
             {
                 state.memories.forget(id);
@@ -193,11 +193,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
             .mobs
             .iter()
             .filter_map(|mob| {
-                if mob.health <= 0.0
-                    || mob.is_invisible()
-                    || mob.kind.category == "monster"
-                    || &*mob.kind.id == "minecraft:player"
-                {
+                if mob.health <= 0.0 || mob.is_invisible() || &*mob.kind.id == "minecraft:player" {
                     return None;
                 }
                 let id = *game.persist.uuids.get(&mob.id)?;
