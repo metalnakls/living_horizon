@@ -223,3 +223,21 @@ impl mod_api::Hooks for LivingHorizon {
         }
     }
 }
+
+/// A live terrain provider may be registered by a compatible optional mod.
+pub type GroundQuery = fn(&std::path::Path, &str, bool, i32, i32, f64, i32) -> Option<(u32, i32)>;
+thread_local! { static GROUND_QUERY: Cell<Option<GroundQuery>> = const { Cell::new(None) }; }
+pub fn set_ground_query(query: Option<GroundQuery>) {
+    GROUND_QUERY.set(query);
+}
+pub fn distant_ground(
+    root: &std::path::Path,
+    dimension: &str,
+    remote: bool,
+    x: i32,
+    z: i32,
+    y: f64,
+    clearance: i32,
+) -> Option<(u32, i32)> {
+    GROUND_QUERY.get()?(root, dimension, remote, x, z, y, clearance)
+}

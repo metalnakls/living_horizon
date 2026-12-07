@@ -563,6 +563,11 @@ fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizo
     use horizon_items::blocks::Fluid;
     let p = mob.position;
     let origin = [p.x, p.y, p.z];
+    let clearance = mob.dims().1.ceil().max(2.0);
+    if !clearance.is_finite() || clearance > 16.0 {
+        return None;
+    }
+    let clearance = clearance as i32;
     let mut heights = [f64::NAN; 17 * 17];
     let (bx, by, bz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
     for i in 0..17 {
@@ -570,9 +575,29 @@ fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizo
             let x = bx + i as i32 - 8;
             let z = bz + j as i32 - 8;
             if !game.world.is_loaded_at(x, by, z) {
+                if let Some((state, top)) = living_horizon::distant_ground(
+                    &game.save.root,
+                    game.dim.id(),
+                    game.remote.is_some() && game.integrated.is_none(),
+                    x,
+                    z,
+                    p.y,
+                    clearance,
+                ) {
+                    let facts = game
+                        .res
+                        .facts()
+                        .get(horizon_world::registry::BlockStateId(state));
+                    if facts.full_collision
+                        && facts.fluid == Fluid::None
+                        && !facts.classes.iter().any(|c| c.ends_with("LeavesBlock"))
+                    {
+                        heights[i * 17 + j] = f64::from(top);
+                    }
+                }
                 continue;
             }
-            let mut open = 2;
+            let mut open = 0;
             let mut nearest = f64::INFINITY;
             let mut best = f64::NAN;
             for y in (by - 4..=by + 6).rev() {
@@ -585,7 +610,7 @@ fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizo
                     open += 1;
                     continue;
                 }
-                if open >= 2 {
+                if open >= clearance {
                     let top = y as f64 + bounds.map_or(1.0, |b| b.max_position().y);
                     let gap = (top - p.y).abs();
                     if gap < nearest {
@@ -839,9 +864,6 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     .path_retry
                     .get(&id)
                     .is_some_and(|until| *until > state.tick)
-                && game
-                    .world
-                    .is_loaded_at(x.floor() as i32, y.floor() as i32, z.floor() as i32)
             {
                 path_budget -= 1;
                 plan = ground_plan(game, &mob, id);
