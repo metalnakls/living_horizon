@@ -9,6 +9,9 @@ pub enum Species {
     Parrot,
     Pigeon,
     Gull,
+    Robin,
+    Tit,
+    Duck,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Bird {
@@ -91,6 +94,9 @@ pub struct Options {
     pub parrots: bool,
     pub pigeons: bool,
     pub gulls: bool,
+    pub robins: bool,
+    pub tits: bool,
+    pub ducks: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -106,6 +112,9 @@ impl Default for Options {
             parrots: true,
             pigeons: true,
             gulls: true,
+            robins: true,
+            tits: true,
+            ducks: true,
         }
     }
 }
@@ -171,7 +180,7 @@ impl Sky {
             }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
-            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls } {
+            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls, Species::Robin => !self.options.robins, Species::Tit => !self.options.tits, Species::Duck => !self.options.ducks } {
                 let positions: Vec<_> = f
                     .birds
                     .iter()
@@ -279,7 +288,7 @@ impl Sky {
             let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
-                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls }
+                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls, Species::Robin => !self.options.robins, Species::Tit => !self.options.tits, Species::Duck => !self.options.ducks }
                 || self
                     .flocks
                     .iter()

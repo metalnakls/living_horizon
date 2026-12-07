@@ -26,5 +26,8 @@
   "living_horizon.setting.bird_bats": "Bats",
   "living_horizon.setting.bird_parrots": "Parrots",
   "living_horizon.setting.bird_pigeons": "Pigeons",
-  "living_horizon.setting.bird_gulls": "Gulls"
+  "living_horizon.setting.bird_gulls": "Gulls",
+  "living_horizon.setting.bird_robins": "Robins",
+  "living_horizon.setting.bird_tits": "Tits",
+  "living_horizon.setting.bird_ducks": "Ducks"
 }

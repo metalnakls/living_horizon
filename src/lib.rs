@@ -1,4 +1,5 @@
 pub mod pigeons;
+pub mod perchers;
 pub mod gulls;
 pub mod bats;
 pub mod mounted;
@@ -127,6 +128,9 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
     if let Some(v) = host.setting_bool("bird_parrots") { options.parrots = v; }
     if let Some(v) = host.setting_bool("bird_pigeons") { options.pigeons = v; }
     if let Some(v) = host.setting_bool("bird_gulls") { options.gulls = v; }
+    if let Some(v) = host.setting_bool("bird_robins") { options.robins = v; }
+    if let Some(v) = host.setting_bool("bird_tits") { options.tits = v; }
+    if let Some(v) = host.setting_bool("bird_ducks") { options.ducks = v; }
     BIRD_OPTIONS.set(options);
     let mut limits = DISTANCES.get();
     if let Some(v) = host.setting_f64("mob_distance") {
@@ -169,6 +173,9 @@ impl mod_api::Hooks for LivingHorizon {
             ("bird_parrots","living_horizon.setting.bird_parrots"),
             ("bird_pigeons","living_horizon.setting.bird_pigeons"),
             ("bird_gulls","living_horizon.setting.bird_gulls"),
+            ("bird_robins","living_horizon.setting.bird_robins"),
+            ("bird_tits","living_horizon.setting.bird_tits"),
+            ("bird_ducks","living_horizon.setting.bird_ducks"),
         ] { let _ = registrar.register_setting(mod_api::SettingSpec::toggle(key,label,true)); }
         for (key, label, min, max, default) in [
             (
