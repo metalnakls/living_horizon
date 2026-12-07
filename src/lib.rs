@@ -16,6 +16,7 @@ pub mod glider;
 pub mod lanterns;
 pub mod herd;
 pub mod lost_pet;
+pub mod sea_creature;
 pub mod scene_range;
 pub mod perchers;
 pub mod gulls;
