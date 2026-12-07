@@ -1,8 +1,12 @@
 {
+  "living_horizon.offline.tag": "(offline)",
+  "living_horizon.offline.last_seen": "%s — last seen %s",
+  "living_horizon.offline.unknown": "%s — offline",
   "living_horizon.setting.offline_limit": "Offline Player Limit",
   "living_horizon.setting.offline_limit.tooltip": "Show the nearest offline players. 1001 shows all available.",
   "living_horizon.setting.offline_roam": "Offline Roam (blocks)",
   "living_horizon.setting.offline_life": "Offline Life",
+  "living_horizon.setting.offline_names": "Offline Player Names",
   "living_horizon.setting.offline_players": "Offline Players",
   "living_horizon.setting.sky_birds": "Sky Birds",
   "living_horizon.setting.sky_birds.tooltip": "Show distant birds in the overworld.",

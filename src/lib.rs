@@ -34,6 +34,7 @@ thread_local! {
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
+    static OFFLINE_NAMES: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIFE: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIMIT: Cell<usize> = const { Cell::new(256) };
     static OFFLINE_ROAM: Cell<i32> = const { Cell::new(50) };
@@ -60,6 +61,8 @@ pub fn offline_roam() -> i32 {
 pub fn offline_limit() -> usize {
     OFFLINE_LIMIT.get()
 }
+
+pub fn offline_names_enabled() -> bool { OFFLINE_NAMES.get() }
 
 pub fn offline_life_enabled() -> bool {
     OFFLINE_LIFE.get()
@@ -88,6 +91,7 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
             OFFLINE_ROAM.set((value.round() as i32).clamp(8, 128));
         }
     }
+    if let Some(value) = host.setting_bool("offline_names") { OFFLINE_NAMES.set(value); }
     if let Some(value) = host.setting_bool("offline_life") {
         OFFLINE_LIFE.set(value);
     }
@@ -226,6 +230,7 @@ impl mod_api::Hooks for LivingHorizon {
         for (key, label) in [
             ("offline_players", "living_horizon.setting.offline_players"),
             ("offline_life", "living_horizon.setting.offline_life"),
+            ("offline_names", "living_horizon.setting.offline_names"),
             ("distant_mobs", "living_horizon.setting.distant_mobs"),
             (
                 "distant_entities",

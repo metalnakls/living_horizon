@@ -1,0 +1,6 @@
+{
+  "living_horizon.offline.tag": "(офлайн)",
+  "living_horizon.offline.last_seen": "%s — последний раз в сети: %s",
+  "living_horizon.offline.unknown": "%s — офлайн",
+  "living_horizon.setting.offline_names": "Имена игроков вне сети"
+}

@@ -91,3 +91,27 @@ bindings = [
   { name = "alpha", ty = "f64", value = "alpha" },
   { name = "lines", ty = "&mut Vec<horizon_client::gizmos::Line>", value = "&mut *lines" },
 ]
+
+[[native.mixin]]
+id = "offline_name_tags"
+kind = "HEAD"
+target = "horizon_client::game::names::Game<'_>::name_tag_geometry"
+helper = "src/mixins/offline_names.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "camera", ty = "glam::DVec3", value = "camera" },
+  { name = "alpha", ty = "f64", value = "alpha" },
+  { name = "out", ty = "&mut Vec<horizon_client::mesher::Vertex>", value = "&mut *out" },
+  { name = "see_through", ty = "&mut Vec<horizon_client::mesher::Vertex>", value = "&mut *see_through" },
+]
+
+[[native.mixin]]
+id = "offline_last_seen"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::gui_render_post::Game<'_>::native_gui_render_post"
+helper = "src/mixins/offline_hud.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "&mut *batch" },
+  { name = "gui_hidden", ty = "bool", value = "gui_hidden" },
+]

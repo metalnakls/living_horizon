@@ -3770,3 +3770,74 @@ pub(super) fn draw(
         }
     });
 }
+
+/// Draw the same selected offline figures as the body pass, at vanilla name-tag range.
+pub(super) fn draw_offline_names(game: &mut Game<'_>, camera: glam::DVec3, alpha: f64, out: &mut Vec<horizon_client::mesher::Vertex>, see_through: &mut Vec<horizon_client::mesher::Vertex>) {
+    if !living_horizon::offline_names_enabled() || !living_horizon::offline_players_enabled() { return; }
+    let labels = STATE.with(|slot| {
+        let slot=slot.borrow(); let Some(state)=slot.as_ref() else { return Vec::new() };
+        let active=state.last_player_news.is_some_and(|last| state.tick.saturating_sub(last)<60);
+        let names:HashMap<*const FarPlayer,&String>=state.offline_players.iter().map(|(name,p)|(p as *const FarPlayer,name)).collect();
+        selected_players(game,state,camera,active).into_iter().filter_map(|p| {
+            let name = names.get(&(p as *const FarPlayer))?;
+            let m=&p.mob;
+            let at=glam::DVec3::new(m.previous.x+(m.position.x-m.previous.x)*alpha,
+                m.previous.y+(m.position.y-m.previous.y)*alpha+m.name_tag_height()+0.5,
+                m.previous.z+(m.position.z-m.previous.z)*alpha);
+            ((at-camera).length_squared() <= 64.0*64.0).then(|| ((*name).clone(),at,p.light))
+        }).collect::<Vec<_>>()
+    });
+    for (name,at,light) in labels {
+        let tag=horizon_client::lang::get_or("living_horizon.offline.tag","(offline)");
+        let text=horizon_client::text::Text::untrusted(&format!("{name} §7{tag}")).resolve_legacy();
+        let lines=[(text,0.0)]; let o=at-camera;
+        game.mark_entity(out.len(),"minecraft:name_tag");
+        let packed=(light & 0xff).max(32) | (((light >> 8) & 0xff).max(32) << 8);
+        let patches=game.name_tag_quads(o,&lines,0xff,false,0,packed,0.025,out);
+        game.map_patches.extend(patches);
+        let patches=game.name_tag_quads(o,&lines,0x7f,true,2,0,0.025,see_through);
+        game.map_patches.extend(patches);
+    }
+}
+
+/// Show the nearest selected offline player under the unobstructed three-block aim ray.
+pub(super) fn draw_offline_hud(game: &Game<'_>, batch: &mut horizon_client::hud::HudBatch, hidden: bool) {
+    if hidden || game.screen != crate::game::Screen::Playing || game.dialog_open()
+        || !living_horizon::offline_players_enabled() || !living_horizon::offline_names_enabled() { return; }
+    let Some((eye,direction))=game.aim() else { return };
+    let wall=game.clip_ray(eye,direction,3.0).map(|h|(0..3).map(|i|(h.point[i]-eye[i]).powi(2)).sum::<f64>().sqrt()).unwrap_or(3.000001);
+    let label=STATE.with(|slot| {
+        let slot=slot.borrow(); let state=slot.as_ref()?;
+        let active=state.last_player_news.is_some_and(|last|state.tick.saturating_sub(last)<60);
+        let selected=selected_players(game,state,glam::DVec3::from_array(eye),active);
+        let mut best:Option<(f64,&FarPlayer)>=None;
+        for p in selected {
+            if p.resting.is_none() { continue; }
+            let pose=if p.mob.extra.ints[1]!=0 { living_horizon::aim::Pose::Sleeping }
+                else if p.mob.extra.passenger && !p.reported_riding { living_horizon::aim::Pose::Sitting }
+                else { living_horizon::aim::Pose::Standing };
+            let v=p.mob.position;
+            if let Some(distance)=living_horizon::aim::hit(eye,direction,[v.x,v.y,v.z],pose,3.0,wall) {
+                if best.is_none_or(|(old,_)|distance<old) { best=Some((distance,p)); }
+            }
+        }
+        let (_,chosen)=best?;
+        let name=state.offline_players.iter().find(|(_,p)|std::ptr::eq(*p,chosen))?.0;
+        let seen=state.offline_book.visible().into_iter().find(|p|p.name.eq_ignore_ascii_case(name)).map_or(0,|p|p.last_seen);
+        use chrono::TimeZone;
+        let date=(seen>0).then(||chrono::Local.timestamp_millis_opt(seen).single()).flatten();
+        let language=horizon_client::lang::code();
+        Some(match date {
+            Some(d)=>{
+                let format=if language.starts_with("ru_") { "%d.%m.%Y, %H:%M" } else { "%b %-d, %Y, %-I:%M %p" };
+                let date=d.format(format).to_string();
+                horizon_client::lang::tr("living_horizon.offline.last_seen", &[name, &date])
+            },
+            None=>horizon_client::lang::tr("living_horizon.offline.unknown", &[name]),
+        })
+    });
+    if let Some(text)=label {
+        let atlas=&game.gui.atlas; let width=horizon_client::hud::HudBatch::text_width(atlas,&text);
+        batch.text(atlas,&text,(batch.width-width)/2.0,batch.height/2.0+10.0,u32::MAX,true);
+    }
+}
