@@ -107,6 +107,17 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Decode the byte-array envelope used by Fabric and NeoForge's payload codec.
+/// The VarInt length belongs to the channel payload, not the positions message.
+pub fn payload_message(data: &[u8]) -> Option<&[u8]> {
+    let mut reader = Reader { data };
+    let size = reader.varint()?;
+    if size > 1_000_000 || size != reader.data.len() {
+        return None;
+    }
+    reader.take(size)
+}
+
 /// Decode version 3–6 mob reports. Unsupported message kinds and damaged
 /// records return None; later fields within a length-delimited record are skipped.
 pub fn decode_mobs(data: &[u8]) -> Option<Mobs> {
@@ -374,6 +385,28 @@ mod tests {
             })
         );
         assert!(decode_mobs(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn reads_java_length_prefixed_payload_and_rejects_bad_envelopes() {
+        let data = include_bytes!("../tests/fixtures/mobs-v6.bin");
+        let mut framed = vec![data.len() as u8];
+        framed.extend_from_slice(data);
+        assert_eq!(
+            decode_mobs(payload_message(&framed).unwrap())
+                .unwrap()
+                .mobs
+                .len(),
+            1
+        );
+        assert!(payload_message(data).is_none());
+        assert!(payload_message(&framed[..framed.len() - 1]).is_none());
+        framed.push(0);
+        assert!(payload_message(&framed).is_none());
+        let mut long = vec![0x80, 0x01];
+        long.extend_from_slice(&[0; 128]);
+        assert_eq!(payload_message(&long).unwrap().len(), 128);
+        assert!(payload_message(&[0xff, 0xff, 0xff, 0xff, 0x1f]).is_none());
     }
 
     #[test]

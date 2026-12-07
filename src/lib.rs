@@ -70,9 +70,12 @@ impl mod_api::Hooks for LivingHorizon {
         if payload.channel != "livinghorizon:positions" {
             return;
         }
-        let report = match payload.data.get(8) {
-            Some(1) => protocol::decode_mobs(&payload.data).map(Report::Mobs),
-            Some(0 | 2) => protocol::decode_players(&payload.data).map(Report::Players),
+        let Some(data) = protocol::payload_message(&payload.data) else {
+            return;
+        };
+        let report = match data.get(8) {
+            Some(1) => protocol::decode_mobs(data).map(Report::Mobs),
+            Some(0 | 2) => protocol::decode_players(data).map(Report::Players),
             _ => None,
         };
         if let Some(report) = report {
