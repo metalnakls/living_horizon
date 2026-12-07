@@ -184,6 +184,9 @@ impl Plan {
         }
         Some([x, height, z])
     }
+    pub fn ground(&self) -> &Ground {
+        &self.ground
+    }
     pub fn origin(&self) -> [f64; 3] {
         self.ground.origin
     }

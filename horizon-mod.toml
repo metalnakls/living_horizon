@@ -45,3 +45,9 @@ id = "leave"
 kind = "HEAD"
 target = "horizon_client::game::remote::connection::Game<'_>::leave_server_with"
 helper = "src/mixins/leave.rs"
+
+[[native.mixin]]
+id = "closing"
+kind = "HEAD"
+target = "horizon_client::game::saving::Game<'_>::begin_closing_save"
+helper = "src/mixins/close.rs"

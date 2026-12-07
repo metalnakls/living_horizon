@@ -57,6 +57,11 @@ impl<K: Eq + Hash + Clone, T> Memories<K, T> {
         }
     }
 
+    /// Snapshot all memories without exposing them as game entities.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &T)> {
+        self.entries.iter().map(|(key, m)| (key, &m.entity))
+    }
+
     /// Reuse a path while refreshing the visual observation of an entity.
     pub fn get(&self, key: &K) -> Option<&T> {
         self.entries.get(key).map(|m| &m.entity)

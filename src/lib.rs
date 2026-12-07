@@ -1,8 +1,10 @@
+pub mod journal;
 pub mod memory;
 pub mod motion;
 pub mod pages;
 pub mod paths;
 pub mod protocol;
+pub mod snapshot;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

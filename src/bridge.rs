@@ -11,10 +11,16 @@ struct Picture {
     light: u32,
     plan: Option<living_horizon::paths::Plan>,
     anchor_yaw: f32,
+    anchor_head: f32,
+    anchor_pitch: f32,
 }
 
 struct State {
-    world: (std::path::PathBuf, String),
+    world: (std::path::PathBuf, String, i64, String),
+    journal: Option<std::path::PathBuf>,
+    journal_blocked: bool,
+    had_revision: bool,
+    save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     tick: u64,
     last_player_news: Option<u64>,
     path_retry: HashMap<[i32; 4], u64>,
@@ -30,11 +36,19 @@ thread_local! {
 }
 
 pub(super) fn clear() {
-    STATE.with(|state| *state.borrow_mut() = None);
+    STATE.with(|state| {
+        if let Some(mut old) = state.borrow_mut().take() {
+            persist(&mut old, true);
+        }
+    });
     living_horizon::clear_reports();
 }
 
 pub(super) fn observe(game: &Game<'_>) {
+    if game.pending_save.is_some() {
+        clear();
+        return;
+    }
     let Some(player) = game.player.as_ref().filter(|_| game.title.is_none()) else {
         clear();
         return;
@@ -43,11 +57,23 @@ pub(super) fn observe(game: &Game<'_>) {
         .remote
         .as_ref()
         .map_or_else(|| game.dim.id().to_owned(), |r| r.level.clone());
-    let world = (game.save.root.clone(), dimension);
+    let (seed, address) = game.remote.as_ref().map_or_else(
+        || (0, String::new()),
+        |r| (r.hashed_seed, r.session.address.clone()),
+    );
+    let world = (game.save.root.clone(), dimension, seed, address);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.as_ref().is_none_or(|s| s.world != world) {
-            *state = Some(State {
+            if let Some(mut old) = state.take() {
+                persist(&mut old, true);
+            }
+            let journal = journal_path(game, &world.1);
+            let mut fresh = State {
+                journal,
+                journal_blocked: false,
+                had_revision: false,
+                save_job: None,
                 world,
                 tick: 0,
                 last_player_news: None,
@@ -57,11 +83,16 @@ pub(super) fn observe(game: &Game<'_>) {
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
                 offline_pages: Default::default(),
-            });
+            };
+            restore(game, &mut fresh);
+            *state = Some(fresh);
         }
         let state = state.as_mut().unwrap();
         update_shared(game, state);
         state.tick += 1;
+        if state.tick % 6000 == 0 {
+            persist(state, false);
+        }
         let live: HashSet<_> = game
             .mobs
             .iter()
@@ -143,6 +174,8 @@ pub(super) fn observe(game: &Game<'_>) {
                         light: game.mob_packed_light(mob, 1.0),
                         plan,
                         anchor_yaw: mob.body_yaw,
+                        anchor_head: mob.head_yaw,
+                        anchor_pitch: mob.head_pitch,
                     },
                 ))
             })
@@ -159,6 +192,193 @@ pub(super) fn observe(game: &Game<'_>) {
                 )
         });
     });
+}
+
+// A local world's owner is the integrated server, not the client's temporary SaveDir.
+fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
+    use horizon_client::server_terrain::level_dir;
+    if let Some(server) = &game.integrated {
+        let root = server.call(|server| server.world_root.clone())?;
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(
+            level_dir(&root.join("data/livinghorizon"), "local", 0, dimension)
+                .join("memories.lhjournal"),
+        );
+    }
+    let remote = game.remote.as_ref()?;
+    if !remote.external_server
+        || game.options.split_guest
+        || remote
+            .session
+            .address
+            .starts_with(horizon_client::net::FRIEND)
+    {
+        return None;
+    }
+    let root = game
+        .options
+        .game_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())?;
+    Some(
+        level_dir(
+            &root.join("livinghorizon/mobs"),
+            &remote.session.address,
+            remote.hashed_seed,
+            dimension,
+        )
+        .join("memories.lhjournal"),
+    )
+}
+
+fn restore(game: &Game<'_>, state: &mut State) {
+    let Some(path) = state.journal.as_ref() else {
+        return;
+    };
+    let revisions = match living_horizon::journal::read(path) {
+        Ok(r) => r,
+        Err(error) => {
+            eprintln!("Living Horizon: could not read memory history: {error}");
+            state.journal_blocked = true;
+            return;
+        }
+    };
+    state.journal_blocked = revisions.damaged;
+    if revisions.damaged {
+        eprintln!(
+            "Living Horizon: memory history has a damaged tail; using its last complete revision and leaving it untouched"
+        );
+    }
+    let Some(bytes) = revisions.current else {
+        return;
+    };
+    state.had_revision = true;
+    let Some(saved) = living_horizon::snapshot::decode(&bytes) else {
+        eprintln!(
+            "Living Horizon: the latest memory revision is not understood; leaving it untouched"
+        );
+        state.journal_blocked = true;
+        return;
+    };
+    let mut entries = Vec::new();
+    for saved in saved {
+        let Some(kind) = game.res.mob_types().get(&saved.kind).cloned() else {
+            // Do not save an incomplete projection over a revision whose mod is absent.
+            state.journal_blocked = true;
+            eprintln!(
+                "Living Horizon: a remembered mob type is unavailable; leaving its history untouched"
+            );
+            continue;
+        };
+        let [x, y, z] = saved.position;
+        let mut mob = Mob::new_remote(
+            0,
+            kind,
+            horizon_core::geometry::Vec3::new(x, y, z),
+            saved.yaw,
+        );
+        mob.body_yaw = saved.yaw;
+        mob.previous_body_yaw = saved.yaw;
+        mob.head_yaw = saved.head_yaw;
+        mob.previous_head_yaw = saved.head_yaw;
+        mob.head_pitch = saved.head_pitch;
+        mob.previous_head_pitch = saved.head_pitch;
+        mob.extra.age = saved.age;
+        mob.extra.variant = saved.variant;
+        mob.extra.variant2 = saved.variant2;
+        mob.extra.color = saved.color;
+        let seed = ((saved.id[0] as u32 as u64) << 32) | saved.id[3] as u32 as u64;
+        let plan = saved
+            .ground
+            .and_then(|g| living_horizon::paths::Plan::choose(g, mob.dims().0, seed));
+        entries.push((
+            saved.id,
+            Picture {
+                mob,
+                light: saved.light,
+                plan,
+                anchor_yaw: saved.yaw,
+                anchor_head: saved.head_yaw,
+                anchor_pitch: saved.head_pitch,
+            },
+        ));
+    }
+    state.memories.update(0, entries, |_| false);
+}
+
+fn persist(state: &mut State, wait: bool) {
+    if let Some(job) = state.save_job.take() {
+        if !wait && !job.is_finished() {
+            state.save_job = Some(job);
+            return;
+        }
+        match job.join() {
+            Ok(Ok(wrote)) => state.had_revision |= wrote,
+            Ok(Err(error)) => {
+                eprintln!("Living Horizon: could not save memory history: {error}");
+                state.journal_blocked = true;
+            }
+            Err(_) => {
+                eprintln!("Living Horizon: memory writer stopped unexpectedly");
+                state.journal_blocked = true;
+            }
+        }
+    }
+    if state.journal_blocked {
+        return;
+    }
+    let Some(path) = state.journal.clone() else {
+        return;
+    };
+    let mut saved: Vec<_> = state
+        .memories
+        .iter()
+        .map(|(id, picture)| {
+            let mob = &picture.mob;
+            let p = picture
+                .plan
+                .as_ref()
+                .map_or([mob.position.x, mob.position.y, mob.position.z], |plan| {
+                    plan.origin()
+                });
+            living_horizon::snapshot::SavedMob {
+                id: *id,
+                kind: mob.kind.id.to_string(),
+                position: p,
+                yaw: picture.anchor_yaw,
+                head_yaw: picture.anchor_head,
+                head_pitch: picture.anchor_pitch,
+                age: mob.extra.age,
+                variant: mob.extra.variant,
+                variant2: mob.extra.variant2,
+                color: mob.extra.color,
+                light: picture.light,
+                ground: picture.plan.as_ref().map(|plan| plan.ground().clone()),
+            }
+        })
+        .collect();
+    if saved.is_empty() && !state.had_revision {
+        return;
+    }
+    let Some(data) = living_horizon::snapshot::encode(&mut saved) else {
+        eprintln!("Living Horizon: could not encode memory history");
+        return;
+    };
+    if wait {
+        match living_horizon::journal::append(&path, &data) {
+            Ok(wrote) => state.had_revision |= wrote,
+            Err(error) => {
+                eprintln!("Living Horizon: could not save memory history: {error}");
+                state.journal_blocked = true;
+            }
+        }
+    } else {
+        state.save_job = Some(std::thread::spawn(move || {
+            living_horizon::journal::append(&path, &data)
+        }));
+    }
 }
 
 fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizon::paths::Plan> {
@@ -380,7 +600,11 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 .or_else(|| state.shared.get(&id));
             let mut plan = None;
             let mut anchor_yaw = mob.body_yaw;
+            let mut anchor_head = mob.head_yaw;
+            let mut anchor_pitch = mob.head_pitch;
             if let Some(previous) = previous {
+                anchor_head = previous.anchor_head;
+                anchor_pitch = previous.anchor_pitch;
                 mob.age = previous.mob.age;
                 mob.head_yaw = previous.mob.head_yaw;
                 mob.previous_head_yaw = previous.mob.previous_head_yaw;
@@ -411,6 +635,8 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 id,
                 Picture {
                     anchor_yaw,
+                    anchor_head,
+                    anchor_pitch,
                     mob,
                     light: 240,
                     plan,
@@ -482,6 +708,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             player.name,
             Picture {
                 anchor_yaw: mob.body_yaw,
+                anchor_head: mob.head_yaw,
+                anchor_pitch: mob.head_pitch,
                 mob,
                 light: 240,
                 plan: None,
