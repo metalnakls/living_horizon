@@ -63,6 +63,24 @@ impl Survey {
         from: [f64; 3],
         targets: &[[i32; 3]],
     ) -> Option<(usize, Vec<[f64; 3]>)> {
+        self.route_to_cells(from, targets, false)
+    }
+
+    /// Route onto a reachable ground cell, as needed for a covered spot.
+    pub fn route_to_any_cell(
+        &self,
+        from: [f64; 3],
+        targets: &[[i32; 3]],
+    ) -> Option<(usize, Vec<[f64; 3]>)> {
+        self.route_to_cells(from, targets, true)
+    }
+
+    fn route_to_cells(
+        &self,
+        from: [f64; 3],
+        targets: &[[i32; 3]],
+        exact: bool,
+    ) -> Option<(usize, Vec<[f64; 3]>)> {
         if self.scanned != self.heights.len() || targets.is_empty() {
             return None;
         }
@@ -76,7 +94,8 @@ impl Survey {
         // share a neighbor; retain all of them so a different floor does not mask a valid one.
         let mut neighbors: HashMap<usize, Vec<usize>> = HashMap::new();
         for (n, target) in targets.iter().enumerate() {
-            for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            let offsets: &[[i32; 2]] = if exact { &[[0, 0]] } else { &[[1, 0], [-1, 0], [0, 1], [0, -1]] };
+            for &[dx, dz] in offsets {
                 if let (Some(x), Some(z)) = (target[0].checked_add(dx), target[2].checked_add(dz)) {
                     if let Some(i) = self.index(x, z) {
                         neighbors.entry(i).or_default().push(n);
@@ -168,6 +187,15 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_target_requires_its_cell_to_be_reachable() {
+        let mut s = Survey::new([0, 0], 8);
+        assert!(s.advance(1000, |x, z| if x == 3 && z == 0 { None } else { Some(64.) }));
+        assert!(s.route_to_any_cell([0.5, 64., 0.5], &[[3, 64, 0]]).is_none());
+        assert!(s.route_to_any([0.5, 64., 0.5], &[[3, 64, 0]]).is_some());
+        let (_, route) = s.route_to_any_cell([0.5, 64., 0.5], &[[2, 64, 0]]).unwrap();
+        assert_eq!(route.last(), Some(&[2.5, 64., 0.5]));
+    }
     #[test]
     fn samples_incrementally_and_routes_beyond_old_limit() {
         let mut s = Survey::new([0, 0], 50);

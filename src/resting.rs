@@ -126,6 +126,22 @@ pub struct Visit {
     pub until: u64,
 }
 
+/// The original selects a stable six in ten by lowercase Java string hash.
+pub fn shelters(name: &str) -> bool {
+    let hash = name.to_lowercase().encode_utf16().fold(0i32, |n, c| n.wrapping_mul(31).wrapping_add(i32::from(c)));
+    let mut z = (hash as i64 as u64).wrapping_add(17u64.wrapping_mul(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((z ^ (z >> 31)) as i64).rem_euclid(10) < 6
+}
+
+#[derive(Clone)]
+pub struct ShelterJourney {
+    pub target: [i32; 3],
+    pub route: Vec<[f64; 3]>,
+    pub cursor: usize,
+}
+
 #[derive(Clone)]
 pub struct BedJourney {
     pub head: [i32; 3],
@@ -138,6 +154,8 @@ pub struct BedJourney {
 #[derive(Clone)]
 pub struct Resting {
     pub anchor: [f64; 3],
+    pub shelter: Option<ShelterJourney>,
+    pub shelter_retry: u64,
     pub bed: Option<BedJourney>,
     pub bed_retry: u64,
     pub visit: Option<Visit>,
@@ -151,6 +169,8 @@ impl Resting {
     pub fn new(anchor: [f64; 3]) -> Self {
         Self {
             anchor,
+            shelter: None,
+            shelter_retry: 0,
             bed: None,
             bed_retry: 0,
             visit: None,
@@ -166,6 +186,8 @@ impl Resting {
         let changed = (0..3).any(|i| (anchor[i] - self.anchor[i]).abs() > 0.01);
         if changed {
             self.anchor = anchor;
+            self.shelter = None;
+            self.shelter_retry = 0;
             self.bed = None;
             self.bed_retry = 0;
             self.visit = None;

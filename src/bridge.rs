@@ -99,6 +99,8 @@ struct LongSurvey {
     radius: i32,
     ground: living_horizon::survey::Survey,
     targets: Vec<[i32; 3]>,
+    covers: Vec<[i32; 3]>,
+    seeking_cover: bool,
 }
 
 struct State {
@@ -1710,6 +1712,16 @@ fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
     )
 }
 
+/// A solid roof or leaves within the source's 20-block shelter range.
+fn covered(game: &Game<'_>, at: [i32; 3]) -> bool {
+    for up in 2..=20 {
+        let y = at[1].saturating_add(up);
+        if !game.world.is_loaded_at(at[0], y, at[2]) { return false; }
+        if game.block_collision_shape([at[0], y, at[2]]).bounds().is_some() { return true; }
+    }
+    false
+}
+
 /// A visible and unoccupied bed head in loaded terrain.
 fn available_bed(game: &Game<'_>, head: [i32; 3]) -> Option<(i32, f64)> {
     if !game.world.is_loaded_at(head[0], head[1], head[2]) {
@@ -2172,6 +2184,11 @@ fn tick_resting(
         current[2].floor() as i32,
     );
     let night = (12542..=23459).contains(&game.world.day_time.rem_euclid(24000));
+    let raining = game.weather_levels(1.0).0 > 0.2 && game.can_have_weather();
+    let sheltering = raining && living_horizon::resting::shelters(name);
+    let wet = sheltering && game.raining_at(crate::game::BlockPos::new(current[0].floor() as i32, (current[1] + 1.62).floor() as i32, current[2].floor() as i32));
+    if !enabled || !loaded || player.reported_riding || !sheltering { resting.shelter = None; }
+    if sheltering && wet { resting.visit = None; }
     let valid_bed = resting
         .bed
         .as_ref()
@@ -2249,6 +2266,7 @@ fn tick_resting(
         }
         player.mob.extra.ints[1] = 0;
         resting.visit = None;
+        resting.shelter = None;
         return;
     }
     if let Some(strike) = &player.strike {
@@ -2268,6 +2286,7 @@ fn tick_resting(
             player.mob.extra.ints[1] = 0;
             player.mob.extra.passenger = false;
             resting.visit = None;
+            resting.shelter = None;
             let yaw = (-(from[0] - current[0]))
                 .atan2(from[2] - current[2])
                 .to_degrees() as f32;
@@ -2282,9 +2301,11 @@ fn tick_resting(
             job.owner != name
                 || job.anchor != anchor
                 || job.night != night
+                || job.seeking_cover != sheltering
                 || job.radius != living_horizon::offline_roam()
         }) || resting.bed.is_some()
-            || resting.visit.is_some();
+            || resting.visit.is_some()
+            || resting.shelter.is_some();
         if invalid {
             *survey_job = None;
             survey_queue.finish(name);
@@ -2300,12 +2321,20 @@ fn tick_resting(
                         living_horizon::offline_roam(),
                     ),
                     targets: Vec::new(),
+                    covers: Vec::new(),
+                    seeking_cover: sheltering,
                 });
             }
             if let Some(job) = survey_job.as_mut() {
                 let by = anchor[1].floor() as i32;
                 let done = job.ground.advance(96, |x, z| {
                     let height = sample_loaded_column(game, x, z, anchor[1], 2);
+                    if job.seeking_cover && job.covers.len() < 4096 {
+                        if let Some(y) = height {
+                            let at = [x, y.floor() as i32, z];
+                            if covered(game, at) { job.covers.push(at); }
+                        }
+                    }
                     if game.world.is_loaded_at(x, by, z) && job.targets.len() < 4096 {
                         for y in by.saturating_sub(4)..=by.saturating_add(6) {
                             let at = [x, y, z];
@@ -2343,7 +2372,8 @@ fn tick_resting(
                             }
                         })
                         .collect();
-                    if let Some((index, route)) = job.ground.route_to_any(current, &targets) {
+                    let normal = if night || !job.seeking_cover { job.ground.route_to_any(current, &targets) } else { None };
+                    if let Some((index, route)) = normal {
                         let target = targets[index];
                         if night {
                             if let Some((facing, _)) = available_bed(game, target) {
@@ -2371,6 +2401,13 @@ fn tick_resting(
                                 until: 0,
                             });
                         }
+                    }
+                    if job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
+                        let covers: Vec<_> = job.covers.iter().copied().filter(|at| covered(game, *at)).collect();
+                        if let Some((index, route)) = job.ground.route_to_any_cell(current, &covers) {
+                            resting.shelter = Some(living_horizon::resting::ShelterJourney { target: covers[index], route, cursor: 0 });
+                        }
+                        resting.shelter_retry = tick.saturating_add(200);
                     }
                     *survey_job = None;
                     survey_queue.finish(name);
@@ -2438,6 +2475,34 @@ fn tick_resting(
             bed.sleeping = true;
         }
         return;
+    }
+    if sheltering {
+        if let Some(shelter) = &mut resting.shelter {
+            if !covered(game, shelter.target) {
+                resting.shelter = None;
+            } else {
+                player.mob.extra.passenger = false;
+                while shelter.cursor < shelter.route.len() {
+                    let target = shelter.route[shelter.cursor];
+                    let dx = target[0]-current[0]; let dz = target[2]-current[2];
+                    let distance = dx.hypot(dz);
+                    if distance < 0.02 { shelter.cursor += 1; continue; }
+                    let amount = distance.min(0.11);
+                    let next = [current[0]+dx/distance*amount, target[1], current[2]+dz/distance*amount];
+                    if within_roam(next, anchor) && safe_resting_step(game, &player.mob, next) {
+                        player.motion.local_step(next, (-dx).atan2(dz).to_degrees() as f32);
+                    } else { resting.shelter = None; }
+                    return;
+                }
+                player.motion.local_step(current, player.motion.head_yaw);
+                return;
+            }
+        }
+        if !wet { player.motion.local_step(current, player.motion.head_yaw); return; }
+        if tick >= resting.shelter_retry {
+            resting.shelter_retry = tick.saturating_add(200);
+            survey_queue.request(name);
+        }
     }
     // With no reachable bed the original waits on its feet until the next search.
     if night {
