@@ -151,6 +151,8 @@ struct State {
     ufo: Option<UfoScene>,
     pass: Option<living_horizon::saucer_pass::Pass>,
     pass_idle:u32,
+    ghost:Option<living_horizon::ghost::Ghost>,
+    ghost_daily:living_horizon::daily::Daily,
     ufo_idle:u32,
     ufo_random:u64,
     sky: living_horizon::birds::Sky,
@@ -240,6 +242,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 ufo:None,
                 pass:None,
                 pass_idle:0,
+                ghost:None,
+                ghost_daily:living_horizon::daily::Daily::new(3).unwrap(),
                 ufo_idle:0,
                 ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
                 sky: living_horizon::birds::Sky::new(seed as u64),
@@ -365,6 +369,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         tick_ufo(game,state,viewer,&live);
         tick_saucer_pass(game,state,viewer);
+        tick_ghost(game,state,viewer);
         for (name, player) in &mut state.online_players {
             animate_player(player);
             resolve_skin(game, name, player);
@@ -660,6 +665,35 @@ fn tick_saucer_pass(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometr
     let gaussian=(-2.*(1.-scene_unit(state)).ln()).sqrt()*(scene_unit(state)*std::f64::consts::TAU).cos();let stop=gaussian*60.;let hover=40+(ufo_random(state)%40) as u32;let turn=(if ufo_random(state)&1==0 {1.}else{-1.})*(0.4+scene_unit(state)*0.8);let up=0.08+scene_unit(state)*0.12;
     let Some(pass)=living_horizon::saucer_pass::Pass::begin(v,f64::from(game.dim.sea_level()),look,ahead,side,height,stop,hover,turn,up) else{return;};
     let roll=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_mut() else{return;};if let Err(error)=calendar.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.pass=Some(pass);
+}
+/// A dry ground column from loaded chunks or full-resolution remembered DH terrain.
+fn ghost_ground(game:&Game<'_>,x:i32,z:i32,hint:f64)->Option<f64> {
+    if game.world.is_loaded_at(x,hint.floor() as i32,z) {
+        let top=game.rain_height(x,z);let lowest=game.world.bottom_y();
+        for by in (lowest..top).rev() {if !game.world.is_loaded_at(x,by,z) {return None;}let facts=game.res.facts().get(game.world.block(x,by,z));if facts.fluid!=horizon_items::blocks::Fluid::None{return None;}if game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref()){continue;}if let Some(bounds)=game.block_collision_shape([x,by,z]).bounds(){return Some(f64::from(by)+bounds.max_position().y);}}
+        return None;
+    }
+    let (state,top)=living_horizon::distant_ground(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),x,z,hint,2)?;let facts=game.res.facts().get(horizon_world::registry::BlockStateId(state));
+    (facts.full_collision && facts.fluid==horizon_items::blocks::Fluid::None && !game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref())).then_some(f64::from(top))
+}
+fn ghost_sight(game:&Game<'_>,eye:[f64;3],point:[f64;3])->bool {
+    let delta=[point[0]-eye[0],point[1]-eye[1],point[2]-eye[2]];let distance=(delta.iter().map(|n|n*n).sum::<f64>()).sqrt();if !distance.is_finite() || distance<=0. {return false;}let direction=delta.map(|n|n/distance);
+    game.clip_ray(eye,direction,distance).is_none_or(|hit| (0..3).map(|i|(hit.point[i]-eye[i]).powi(2)).sum::<f64>().sqrt()>=distance-0.05)
+}
+fn tick_ghost(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
+    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ghost=None;return;}
+    let v=[viewer.x,viewer.y,viewer.z];let Some((eye,direction))=game.aim() else{return;};
+    if let Some(ghost)=state.ghost.as_mut() {
+        let f=ghost.frame();let target=[f.position[0],f.position[1]+1.5,f.position[2]];let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
+        let step=ghost.tick(v,|x,z,sampled| {let xi=x.floor() as i32;let zi=z.floor() as i32;if game.world.is_loaded_at(xi,sampled.floor() as i32,zi){ghost_ground(game,xi,zi,sampled)}else{Some(sampled)}},looked,true);
+        if !step.active {state.ghost=None;}if step.newly_seen {let roll=ufo_random(state) as u32;if let Some(c)=state.calendar.as_mut() {if let Err(error)=c.daily_seen(3,roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;state.ghost=None;}}}return;
+    }
+    let random=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_ref() else{return;};if !state.ghost_daily.due(&calendar.calendar,random){return;}
+    let far=320.;let walk=160+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.045;
+    for _ in 0..40 {let bearing=scene_unit(state)*std::f64::consts::TAU;let distance=22.+scene_unit(state)*(far-22.);let x=v[0]-bearing.sin()*distance;let z=v[2]+bearing.cos()*distance;let angle=scene_unit(state)*std::f64::consts::TAU;let dir=[-angle.sin(),angle.cos()];let mut heights=[0.;5];let mut ok=true;
+        for k in 0..5 {let xx=(x+dir[0]*length*k as f64/4.).floor() as i32;let zz=(z+dir[1]*length*k as f64/4.).floor() as i32;let Some(y)=ghost_ground(game,xx,zz,if k==0 {v[1]}else{heights[k-1]}) else{ok=false;break;};if k>0 && (y-heights[k-1]).abs()>3. {ok=false;break;}heights[k]=y;}
+        if !ok || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);break;
+    }
 }
 // A local world's owner is the integrated server, not the client's temporary SaveDir.
 fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
@@ -3784,6 +3818,12 @@ fn draw_saucer(game:&Game<'_>,f:living_horizon::ufo::UfoFrame,camera:glam::DVec3
         }game.lit_posed_entity(beam_start..out.len(),posed);
     }
 }
+fn draw_ghost(game:&Game<'_>,f:living_horizon::ghost::Frame,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
+    use horizon_client::mobs::anim::Poses;let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];let p=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};let yaw=f.previous_yaw+(f.yaw-f.previous_yaw)*alpha as f32;let base=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32))*glam::Mat4::from_rotation_y((-yaw).to_radians());let start=out.len();let posed=game.posed_vertices();game.mark_translucent_entity(start,"livinghorizon:ghost");let mut poses=Poses::pooled();
+    let swing=if f.walking {(f.age as f32*0.18).sin()*0.5}else{0.};
+    for (lo,hi,pivot,angle) in [([-0.25,0.75,-0.125],[0.25,1.5,0.125],[0.,0.,0.],0.),([-0.25,1.5,-0.25],[0.25,2.,0.25],[0.,0.,0.],0.),([-0.25,0.,-0.125],[0.,0.75,0.125],[-0.125,0.75,0.],swing),([0.,0.,-0.125],[0.25,0.75,0.125],[0.125,0.75,0.],-swing),([-0.5,0.78,-0.125],[-0.25,1.5,0.125],[-0.25,1.5,0.],-swing),([0.25,0.78,-0.125],[0.5,1.5,0.125],[0.25,1.5,0.],swing)] {let part=bird_box("ghost",lo.map(|x|x*16.),hi.map(|x|x*16.));poses.reset(&part);let joint=glam::Vec3::from_array(pivot);let transform=base*glam::Mat4::from_translation(joint)*glam::Mat4::from_rotation_x(angle)*glam::Mat4::from_translation(-joint);horizon_client::mobs::render::draw(&part,transform,&poses,uv,0x41f5cdb9,240,0,out);}
+    game.lit_posed_entity(start..out.len(),posed);
+}
 fn draw_birds(
     game: &Game<'_>,
     state: &State,
@@ -4026,6 +4066,7 @@ pub(super) fn draw(
         }
         if let Some(scene)=state.ufo.as_ref() {draw_saucer(game,scene.animation.frame(),camera,alpha,out);}
         if let Some(pass)=state.pass.as_ref() {draw_saucer(game,pass.frame(),camera,alpha,out);}
+        if let Some(ghost)=state.ghost.as_ref() {draw_ghost(game,ghost.frame(),camera,alpha,out);}
         draw_boats(game, state, camera, alpha, active, &players, out);
         draw_player_carts(game, camera, alpha, active, &players, out);
         let players = players

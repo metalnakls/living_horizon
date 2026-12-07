@@ -34,6 +34,8 @@ impl Store {
  }
  pub fn save(&self)->std::io::Result<bool> {crate::journal::append(&self.path,&self.calendar.encode())}
  pub fn shown(&mut self,random:u32)->std::io::Result<()> {let before=self.calendar.clone();self.calendar.shown(random);if let Err(e)=self.save(){self.calendar=before;return Err(e);}Ok(())}
+ pub fn daily_came(&mut self,number:usize)->std::io::Result<()> {let before=self.calendar.clone();self.calendar.daily_came(number);if let Err(e)=self.save(){self.calendar=before;return Err(e);}Ok(())}
+ pub fn daily_seen(&mut self,number:usize,random:u32)->std::io::Result<()> {let before=self.calendar.clone();self.calendar.daily_seen(number,random);if let Err(e)=self.save(){self.calendar=before;return Err(e);}Ok(())}
 }
 #[cfg(test)] mod tests {
  use super::*;

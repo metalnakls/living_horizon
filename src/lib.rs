@@ -2,6 +2,8 @@ pub mod pigeons;
 pub mod calendar;
 pub mod ufo;
 pub mod saucer_pass;
+pub mod daily;
+pub mod ghost;
 pub mod perchers;
 pub mod gulls;
 pub mod bats;
