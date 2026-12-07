@@ -64,6 +64,8 @@ pub struct Sky {
     random: Random,
     cooldown: [u32; 2],
     flocks: Vec<Flock>,
+    viewer: [f64; 3],
+    eye_height: f64,
 }
 impl Sky {
     pub fn new(seed: u64) -> Self {
@@ -73,9 +75,21 @@ impl Sky {
             random,
             cooldown,
             flocks: Vec::new(),
+            viewer: [0.0; 3],
+            eye_height: 1.62,
         }
     }
-    pub fn tick(&mut self, viewer: [f64; 3], sea: f64, day: bool, raining: bool, reach: f64) {
+    pub fn tick(
+        &mut self,
+        viewer: [f64; 3],
+        eye_height: f64,
+        sea: f64,
+        day: bool,
+        raining: bool,
+        reach: f64,
+    ) {
+        self.viewer = viewer;
+        self.eye_height = eye_height.max(0.0);
         let reach = reach.max(100.0);
         for f in &mut self.flocks {
             f.age += 1;
@@ -224,7 +238,7 @@ impl Sky {
         }
     }
     pub fn birds(&self) -> impl Iterator<Item = Bird> + '_ {
-        self.flocks.iter().flat_map(|f| {
+        self.flocks.iter().flat_map(move |f| {
             f.birds.iter().enumerate().map(move |(i, b)| {
                 let t = f64::from(f.age);
                 let glide = f.departure.is_none()
@@ -254,7 +268,7 @@ impl Sky {
                     None => (flight_position(f, b), f.yaw, 1.0),
                 };
                 Bird {
-                    position,
+                    position: keep_clear(position, self.viewer, self.eye_height),
                     yaw,
                     span: b.span * scale,
                     wing,
@@ -273,6 +287,26 @@ fn flight_position(f: &Flock, b: &Flyer) -> [f64; 3] {
     ]
 }
 
+/// Keep a flying figure at least four blocks from the player's body.
+fn keep_clear(position: [f64; 3], viewer: [f64; 3], eye_height: f64) -> [f64; 3] {
+    let body_y = position[1].clamp(viewer[1], viewer[1] + eye_height);
+    let dx = position[0] - viewer[0];
+    let dy = position[1] - body_y;
+    let dz = position[2] - viewer[2];
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    if distance >= 4.0 {
+        return position;
+    }
+    if distance < 1e-3 {
+        return [viewer[0], body_y + 4.0, viewer[2]];
+    }
+    let scale = 4.0 / distance;
+    [
+        viewer[0] + dx * scale,
+        body_y + dy * scale,
+        viewer[2] + dz * scale,
+    ]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,11 +314,11 @@ mod tests {
     fn flocks_are_bounded_and_do_not_spawn_in_bad_weather() {
         let mut sky = Sky::new(1);
         for _ in 0..3000 {
-            sky.tick([0., 80., 0.], 63., true, true, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, true, 800.);
         }
         assert_eq!(sky.birds().count(), 0);
         for _ in 0..3000 {
-            sky.tick([0., 80., 0.], 63., true, false, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 800.);
         }
         assert!(
             sky.flocks
@@ -303,19 +337,38 @@ mod tests {
         assert!(sky.birds().count() > 0);
     }
     #[test]
+    fn clearance_respects_body_and_eye_height() {
+        assert_eq!(
+            keep_clear([10., 70., 0.], [0., 64., 0.], 1.62),
+            [10., 70., 0.]
+        );
+        assert_eq!(
+            keep_clear([1., 65., 0.], [0., 64., 0.], 1.62),
+            [4., 65., 0.]
+        );
+        assert_eq!(
+            keep_clear([0., 65., 0.], [0., 64., 0.], 1.62),
+            [0., 69., 0.]
+        );
+        assert_eq!(
+            keep_clear([0., 68., 0.], [0., 64., 0.], 1.62),
+            [0., 69.62, 0.]
+        );
+    }
+    #[test]
     fn rain_scatters_then_shrinks_birds_without_abrupt_removal() {
         let mut sky = Sky::new(1);
         while !sky.flocks.iter().any(|f| f.age > 200) {
-            sky.tick([0., 80., 0.], 63., true, false, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 800.);
         }
         sky.flocks.retain(|f| f.age > 200);
         let before: Vec<_> = sky.birds().collect();
-        sky.tick([0., 80., 0.], 63., true, true, 800.);
+        sky.tick([0., 80., 0.], 1.62, 63., true, true, 800.);
         let start: Vec<_> = sky.birds().collect();
         assert_eq!(before.len(), start.len());
         assert!(sky.flocks.iter().all(|f| f.departure.is_some()));
         for _ in 0..80 {
-            sky.tick([0., 80., 0.], 63., true, true, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, true, 800.);
         }
         let fading: Vec<_> = sky.birds().collect();
         assert_eq!(start.len(), fading.len());
@@ -326,7 +379,7 @@ mod tests {
                 .all(|(a, b)| a.span < b.span && a.position != b.position)
         );
         for _ in 0..40 {
-            sky.tick([0., 80., 0.], 63., true, true, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, true, 800.);
         }
         assert_eq!(sky.birds().count(), 0);
     }
@@ -334,19 +387,19 @@ mod tests {
     fn night_does_not_remove_existing_clear_weather_flocks() {
         let mut sky = Sky::new(1);
         while !sky.flocks.iter().any(|f| f.age > 200) {
-            sky.tick([0., 80., 0.], 63., true, false, 800.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 800.);
         }
-        sky.tick([0., 80., 0.], 63., false, false, 800.);
+        sky.tick([0., 80., 0.], 1.62, 63., false, false, 800.);
         assert!(sky.flocks.iter().all(|f| f.departure.is_none()));
     }
     #[test]
     fn birds_move_and_remain_finite() {
         let mut sky = Sky::new(5);
         for _ in 0..1500 {
-            sky.tick([0., 80., 0.], 63., true, false, 200.);
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 200.);
         }
         let before = sky.birds().next().unwrap();
-        sky.tick([0., 80., 0.], 63., true, false, 200.);
+        sky.tick([0., 80., 0.], 1.62, 63., true, false, 200.);
         let after = sky.birds().next().unwrap();
         assert_ne!(before.position, after.position);
         assert!(after.position.iter().all(|n| n.is_finite()));

@@ -140,6 +140,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
             let raining = game.weather_levels(1.0).0 > 0.2;
             state.sky.tick(
                 [viewer.x, viewer.y, viewer.z],
+                game.player
+                    .as_ref()
+                    .map_or(1.62, |p| f64::from(p.dimensions.eye_height)),
                 f64::from(game.dim.sea_level()),
                 day < 12000,
                 raining,
