@@ -4,6 +4,7 @@ pub mod ufo;
 pub mod saucer_pass;
 pub mod daily;
 pub mod ghost;
+pub mod herobrine;
 pub mod perchers;
 pub mod gulls;
 pub mod bats;

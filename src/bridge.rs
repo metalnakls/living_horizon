@@ -140,6 +140,7 @@ struct LongSurvey {
 }
 
 struct UfoScene { animation:living_horizon::ufo::Ufo, cow:Mob }
+struct HerobrineScene { animation: living_horizon::herobrine::Herobrine, mob: Mob }
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -153,6 +154,8 @@ struct State {
     pass_idle:u32,
     ghost:Option<living_horizon::ghost::Ghost>,
     ghost_daily:living_horizon::daily::Daily,
+    herobrine: Option<HerobrineScene>,
+    herobrine_daily: living_horizon::daily::Daily,
     ufo_idle:u32,
     ufo_random:u64,
     sky: living_horizon::birds::Sky,
@@ -244,6 +247,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 pass_idle:0,
                 ghost:None,
                 ghost_daily:living_horizon::daily::Daily::new(3).unwrap(),
+                herobrine:None,
+                herobrine_daily:living_horizon::daily::Daily::new(4).unwrap(),
                 ufo_idle:0,
                 ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
                 sky: living_horizon::birds::Sky::new(seed as u64),
@@ -370,6 +375,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         tick_ufo(game,state,viewer,&live);
         tick_saucer_pass(game,state,viewer);
         tick_ghost(game,state,viewer);
+        tick_herobrine(game,state,viewer);
         for (name, player) in &mut state.online_players {
             animate_player(player);
             resolve_skin(game, name, player);
@@ -693,6 +699,36 @@ fn tick_ghost(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec
     for _ in 0..40 {let bearing=scene_unit(state)*std::f64::consts::TAU;let distance=22.+scene_unit(state)*(far-22.);let x=v[0]-bearing.sin()*distance;let z=v[2]+bearing.cos()*distance;let angle=scene_unit(state)*std::f64::consts::TAU;let dir=[-angle.sin(),angle.cos()];let mut heights=[0.;5];let mut ok=true;
         for k in 0..5 {let xx=(x+dir[0]*length*k as f64/4.).floor() as i32;let zz=(z+dir[1]*length*k as f64/4.).floor() as i32;let Some(y)=ghost_ground(game,xx,zz,if k==0 {v[1]}else{heights[k-1]}) else{ok=false;break;};if k>0 && (y-heights[k-1]).abs()>3. {ok=false;break;}heights[k]=y;}
         if !ok || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);break;
+    }
+}
+fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
+    if !living_horizon::easter_eggs_enabled() || state.world.1 != "minecraft:overworld" { state.herobrine=None; return; }
+    let v=[viewer.x,viewer.y,viewer.z]; let Some((eye,direction))=game.aim() else{return;};
+    let terrain=f64::from(game.terrain_distance().max(0))*16.;
+    if state.herobrine.is_some() {
+        let roll=ufo_random(state) as u32;
+        let scene=state.herobrine.as_mut().unwrap(); let f=scene.animation.frame();
+        let across=(v[0]-f.position[0]).hypot(v[2]-f.position[2]);
+        let target=[f.position[0],f.position[1]+1.6,f.position[2]];
+        let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
+        let drawn=across <= terrain && ghost_ground(game,f.position[0].floor() as i32,f.position[2].floor() as i32,f.position[1]).is_some();
+        let step=scene.animation.tick(v,drawn,looked,roll); let f=scene.animation.frame();
+        scene.mob.previous_yaw=f.previous_yaw;scene.mob.previous_body_yaw=f.previous_yaw;scene.mob.previous_head_yaw=f.previous_yaw;
+        scene.mob.yaw=f.yaw;scene.mob.body_yaw=f.yaw;scene.mob.head_yaw=f.yaw;scene.mob.age=f.age;
+        if !step.active {state.herobrine=None;}
+        if step.newly_seen {let roll=ufo_random(state) as u32;if let Some(c)=state.calendar.as_mut() {if let Err(error)=c.daily_seen(4,roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;state.herobrine=None;}}}
+        return;
+    }
+    let random=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_ref() else{return;};if !state.herobrine_daily.due(&calendar.calendar,random){return;}
+    let far=terrain.min(400.);if far<=60. {return;}
+    let Some(kind)=game.res.player_type().clone() else{return;};
+    for _ in 0..48 {let angle=scene_unit(state)*std::f64::consts::TAU;let distance=60.+scene_unit(state)*(far-60.);let x=(v[0]-angle.sin()*distance).floor()+0.5;let z=(v[2]+angle.cos()*distance).floor()+0.5;
+        let Some(y)=ghost_ground(game,x as i32,z as i32,v[1]) else{continue;};
+        if !ghost_sight(game,eye,[x,y+1.6,z]) || !ghost_sight(game,eye,[x,y+0.6,z]) {continue;}
+        let Some(animation)=living_horizon::herobrine::Herobrine::begin([x,y,z],v,false) else{continue;};let f=animation.frame();
+        let mut mob=Mob::new_remote(u32::MAX,kind.clone(),horizon_core::geometry::Vec3::new(x,y,z),f.yaw);
+        mob.skin=Some("entity/player/wide/steve".to_owned());mob.slim=false;mob.body_yaw=f.yaw;mob.previous_body_yaw=f.yaw;mob.head_yaw=f.yaw;mob.previous_head_yaw=f.yaw;
+        let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(4){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.herobrine=Some(HerobrineScene{animation,mob});break;
     }
 }
 // A local world's owner is the integrated server, not the client's temporary SaveDir.
@@ -3818,6 +3854,15 @@ fn draw_saucer(game:&Game<'_>,f:living_horizon::ufo::UfoFrame,camera:glam::DVec3
         }game.lit_posed_entity(beam_start..out.len(),posed);
     }
 }
+fn draw_herobrine_eyes(game:&Game<'_>,f:living_horizon::herobrine::Frame,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
+    use horizon_client::mobs::anim::Poses;
+    let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];
+    let p=glam::DVec3::from_array(f.position)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};
+    let yaw=f.previous_yaw+(f.yaw-f.previous_yaw)*alpha as f32;let base=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32))*glam::Mat4::from_rotation_y((-yaw).to_radians());
+    let pixel=0.9375f32/16.;let middle=(1.501*16.+3.5)*pixel;let start=out.len();let posed=game.posed_vertices();game.mark_entity(start,"livinghorizon:figure_eyes");let mut poses=Poses::pooled();
+    for side in [-1.,1.] {let center=side*2.*pixel;let part=bird_box("eyes",[(center-pixel)*16.,(middle-0.5*pixel)*16.,4.05*pixel*16.],[(center+pixel)*16.,(middle+0.5*pixel)*16.,4.25*pixel*16.]);poses.reset(&part);horizon_client::mobs::render::draw(&part,base,&poses,uv,0xffffffff,240,0,out);}
+    game.lit_posed_entity(start..out.len(),posed);
+}
 fn draw_ghost(game:&Game<'_>,f:living_horizon::ghost::Frame,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
     use horizon_client::mobs::anim::Poses;let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];let p=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};let yaw=f.previous_yaw+(f.yaw-f.previous_yaw)*alpha as f32;let base=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32))*glam::Mat4::from_rotation_y((-yaw).to_radians());let start=out.len();let posed=game.posed_vertices();game.mark_translucent_entity(start,"livinghorizon:ghost");let mut poses=Poses::pooled();
     let swing=if f.walking {(f.age as f32*0.18).sin()*0.5}else{0.};
@@ -4067,8 +4112,15 @@ pub(super) fn draw(
         if let Some(scene)=state.ufo.as_ref() {draw_saucer(game,scene.animation.frame(),camera,alpha,out);}
         if let Some(pass)=state.pass.as_ref() {draw_saucer(game,pass.frame(),camera,alpha,out);}
         if let Some(ghost)=state.ghost.as_ref() {draw_ghost(game,ghost.frame(),camera,alpha,out);}
+        if let Some(scene)=state.herobrine.as_ref() {draw_herobrine_eyes(game,scene.animation.frame(),camera,alpha,out);}
         draw_boats(game, state, camera, alpha, active, &players, out);
         draw_player_carts(game, camera, alpha, active, &players, out);
+        let herobrine_mob=state.herobrine.as_ref().map(|scene| {
+            let mut mob=scene.mob.clone();let p=glam::DVec3::new(mob.position.x,mob.position.y,mob.position.z)-camera;
+            let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;
+            let pull=if p.length()>reach {reach/p.length()}else{1.};let q=camera+p*pull;
+            mob.position=horizon_core::geometry::Vec3::new(q.x,q.y,q.z);mob.previous=mob.position;mob.extra.model_scale=pull as f32;mob
+        });
         let players = players
             .into_iter()
             .map(|picture| (&picture.mob, picture.light));
@@ -4080,6 +4132,7 @@ pub(super) fn draw(
             .chain(state.bat_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
             .chain(state.parrot_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
             .chain(state.ufo.as_ref().filter(|s|s.animation.frame().cow_visible).map(|s|(&s.cow,240)))
+            .chain(herobrine_mob.as_ref().map(|mob|(mob,240)))
             .chain(players)
         {
             let start = out.len();
