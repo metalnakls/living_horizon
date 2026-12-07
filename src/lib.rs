@@ -25,6 +25,7 @@ thread_local! {
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
     static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
+    static FIGURES: Cell<distances::Visibility> = Cell::new(distances::Visibility::default());
 }
 
 /// The game's tick bridge drains reports on the same client thread on which
@@ -42,6 +43,9 @@ pub fn sky_birds_enabled() -> bool {
     SKY_BIRDS.get()
 }
 
+pub fn figures() -> distances::Visibility {
+    FIGURES.get()
+}
 pub fn distances() -> distances::Limits {
     DISTANCES.get()
 }
@@ -77,6 +81,17 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
         limits.players = v;
     }
     DISTANCES.set(limits);
+    let mut figures = FIGURES.get();
+    if let Some(v) = host.setting_bool("distant_mobs") {
+        figures.mobs = v;
+    }
+    if let Some(v) = host.setting_bool("distant_entities") {
+        figures.entities = v;
+    }
+    if let Some(v) = host.setting_bool("distant_players") {
+        figures.players = v;
+    }
+    FIGURES.set(figures);
 }
 #[derive(Default)]
 struct LivingHorizon;
@@ -132,6 +147,16 @@ impl mod_api::Hooks for LivingHorizon {
             let _ = registrar.register_setting(mod_api::SettingSpec::range(
                 key, label, 0., 4000., 1., default,
             ));
+        }
+        for (key, label) in [
+            ("distant_mobs", "living_horizon.setting.distant_mobs"),
+            (
+                "distant_entities",
+                "living_horizon.setting.distant_entities",
+            ),
+            ("distant_players", "living_horizon.setting.distant_players"),
+        ] {
+            let _ = registrar.register_setting(mod_api::SettingSpec::toggle(key, label, true));
         }
     }
     fn setting_changed(

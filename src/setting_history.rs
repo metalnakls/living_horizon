@@ -2,7 +2,7 @@
 use std::{fs, io, path::Path};
 pub fn default_for(key: &str) -> Option<&'static str> {
     match key {
-        "sky_birds" => Some("true"),
+        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players" => Some("true"),
         "bird_density" => Some("100"),
         "bird_distance" => Some("800"),
         "bird_height" => Some("30"),
@@ -14,7 +14,9 @@ pub fn default_for(key: &str) -> Option<&'static str> {
 }
 fn valid(key: &str, value: &str) -> bool {
     match key {
-        "sky_birds" => matches!(value, "true" | "false"),
+        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players" => {
+            matches!(value, "true" | "false")
+        }
         "bird_density" | "bird_distance" | "bird_height" | "bird_size" | "mob_distance"
         | "entity_distance" | "player_distance" => {
             let Ok(n) = value.parse::<f64>() else {

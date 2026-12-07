@@ -14,6 +14,21 @@ impl Default for Limits {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct Visibility {
+    pub mobs: bool,
+    pub entities: bool,
+    pub players: bool,
+}
+impl Default for Visibility {
+    fn default() -> Self {
+        Self {
+            mobs: true,
+            entities: true,
+            players: true,
+        }
+    }
+}
 pub fn within(distance_squared: f64, limit: f64) -> bool {
     distance_squared.is_finite()
         && distance_squared >= 0.0

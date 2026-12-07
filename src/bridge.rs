@@ -1056,10 +1056,11 @@ fn animate_player(player: &mut FarPlayer) {
 
 fn player_in_range(player: &FarPlayer, camera: glam::DVec3) -> bool {
     let p = player.mob.position;
-    living_horizon::distances::within(
-        (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared(),
-        living_horizon::distances().players,
-    )
+    living_horizon::figures().players
+        && living_horizon::distances::within(
+            (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared(),
+            living_horizon::distances().players,
+        )
 }
 
 fn draw_boats(
@@ -1138,14 +1139,18 @@ fn draw_boats(
         .chain(state.boat_memories.distant(&hidden))
         .filter_map(|p| {
             let d = (glam::DVec3::from_array(p.position) - camera).length_squared();
-            living_horizon::distances::within(d, living_horizon::distances().entities)
-                .then_some((d, p.clone()))
+            (living_horizon::figures().entities
+                && living_horizon::distances::within(d, living_horizon::distances().entities))
+            .then_some((d, p.clone()))
         })
         .collect();
     pictures.extend(player_boats);
     // The vanilla boat renderer stops at its entity-distance cutoff, even while tracked.
     let range = (1.375 + 0.5625 + 1.375) / 3.0 * 64.0 * game.view_scale();
     for boat in &game.boats {
+        if !living_horizon::figures().entities {
+            break;
+        }
         if game.hides_as_camera(boat.id) {
             continue;
         }
@@ -1600,8 +1605,12 @@ pub(super) fn draw(
             .filter_map(|picture| {
                 let p = picture.mob.position;
                 let distance = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
-                living_horizon::distances::within(distance, living_horizon::distances().mobs)
-                    .then_some((distance, &picture.mob, picture.light))
+                (living_horizon::figures().mobs
+                    && living_horizon::distances::within(
+                        distance,
+                        living_horizon::distances().mobs,
+                    ))
+                .then_some((distance, &picture.mob, picture.light))
             })
             .collect();
         visible.extend(
@@ -1619,6 +1628,11 @@ pub(super) fn draw(
             let distance = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
             let (w, h, _) = mob.dims();
             let player = &*mob.kind.id == "minecraft:player";
+            if (player && !living_horizon::figures().players)
+                || (!player && !living_horizon::figures().mobs)
+            {
+                continue;
+            }
             let edge = (w + h + w) / 3.0 * if player { 10.0 } else { 1.0 };
             let vanilla_range = edge * 64.0 * game.view_scale();
             let limit = if player {

@@ -7,5 +7,8 @@
   "living_horizon.setting.bird_size": "Bird Size",
   "living_horizon.setting.mob_distance": "Mob Distance (blocks)",
   "living_horizon.setting.entity_distance": "Entity Distance (blocks)",
-  "living_horizon.setting.player_distance": "Player Distance (blocks)"
+  "living_horizon.setting.player_distance": "Player Distance (blocks)",
+  "living_horizon.setting.distant_mobs": "Distant Mobs",
+  "living_horizon.setting.distant_entities": "Distant Entities",
+  "living_horizon.setting.distant_players": "Distant Players"
 }
