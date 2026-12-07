@@ -1,6 +1,7 @@
 pub mod memory;
 pub mod motion;
 pub mod pages;
+pub mod paths;
 pub mod protocol;
 
 use std::cell::{Cell, RefCell};

@@ -57,6 +57,11 @@ impl<K: Eq + Hash + Clone, T> Memories<K, T> {
         }
     }
 
+    /// Reuse a path while refreshing the visual observation of an entity.
+    pub fn get(&self, key: &K) -> Option<&T> {
+        self.entries.get(key).map(|m| &m.entity)
+    }
+
     /// Forget a live entity that has become ineligible for a visual copy.
     pub fn forget(&mut self, key: &K) {
         self.entries.remove(key);

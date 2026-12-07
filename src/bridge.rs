@@ -9,12 +9,15 @@ use std::collections::{HashMap, HashSet};
 struct Picture {
     mob: Mob,
     light: u32,
+    plan: Option<living_horizon::paths::Plan>,
+    anchor_yaw: f32,
 }
 
 struct State {
     world: (std::path::PathBuf, String),
     tick: u64,
     last_player_news: Option<u64>,
+    path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
     shared: HashMap<[i32; 4], Picture>,
     online_players: HashMap<String, Picture>,
@@ -48,6 +51,7 @@ pub(super) fn observe(game: &Game<'_>) {
                 world,
                 tick: 0,
                 last_player_news: None,
+                path_retry: HashMap::new(),
                 memories: Memories::new(2048),
                 shared: HashMap::new(),
                 online_players: HashMap::new(),
@@ -81,31 +85,68 @@ pub(super) fn observe(game: &Game<'_>) {
                 state.memories.forget(id);
             }
         }
-        let observations = game.mobs.iter().filter_map(|mob| {
-            if mob.health <= 0.0
-                || mob.is_invisible()
-                || mob.kind.category == "monster"
-                || &*mob.kind.id == "minecraft:player"
-            {
-                return None;
-            }
-            let id = *game.persist.uuids.get(&mob.id)?;
-            let mut copy = mob.clone();
-            // A remembered figure no longer receives ticks. Freeze both ends
-            // of its interpolation at the last observed position and pose.
-            copy.previous = copy.position;
-            copy.previous_yaw = copy.yaw;
-            copy.previous_body_yaw = copy.body_yaw;
-            copy.previous_head_yaw = copy.head_yaw;
-            copy.previous_head_pitch = copy.head_pitch;
-            Some((
-                id,
-                Picture {
-                    mob: copy,
-                    light: game.mob_packed_light(mob, 1.0),
-                },
-            ))
-        });
+        state.path_retry.retain(|_, until| *until > state.tick);
+        let mut budget = 2;
+        let observations: Vec<_> = game
+            .mobs
+            .iter()
+            .filter_map(|mob| {
+                if mob.health <= 0.0
+                    || mob.is_invisible()
+                    || mob.kind.category == "monster"
+                    || &*mob.kind.id == "minecraft:player"
+                {
+                    return None;
+                }
+                let id = *game.persist.uuids.get(&mob.id)?;
+                let mut copy = mob.clone();
+                // A remembered figure no longer receives ticks. Freeze both ends
+                // of its interpolation at the last observed position and pose.
+                copy.previous = copy.position;
+                copy.previous_yaw = copy.yaw;
+                copy.previous_body_yaw = copy.body_yaw;
+                copy.previous_head_yaw = copy.head_yaw;
+                copy.previous_head_pitch = copy.head_pitch;
+                let previous = state
+                    .memories
+                    .get(&id)
+                    .and_then(|picture| picture.plan.as_ref());
+                let plan = previous
+                    .filter(|plan| {
+                        let a = plan.origin();
+                        (a[0] - mob.position.x).hypot(a[2] - mob.position.z) < 0.75
+                            && (a[1] - mob.position.y).abs() < 0.5
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        if budget == 0
+                            || state
+                                .path_retry
+                                .get(&id)
+                                .is_some_and(|until| *until > state.tick)
+                        {
+                            return None;
+                        }
+                        budget -= 1;
+                        let plan = ground_plan(game, mob, id);
+                        if plan.is_none() {
+                            state.path_retry.insert(id, state.tick + 200);
+                        } else {
+                            state.path_retry.remove(&id);
+                        }
+                        plan
+                    });
+                Some((
+                    id,
+                    Picture {
+                        mob: copy,
+                        light: game.mob_packed_light(mob, 1.0),
+                        plan,
+                        anchor_yaw: mob.body_yaw,
+                    },
+                ))
+            })
+            .collect();
         state.memories.update(state.tick, observations, |picture| {
             let p = picture.mob.position;
             let dx = p.x - player.position.x;
@@ -118,6 +159,61 @@ pub(super) fn observe(game: &Game<'_>) {
                 )
         });
     });
+}
+
+fn ground_plan(game: &Game<'_>, mob: &Mob, id: [i32; 4]) -> Option<living_horizon::paths::Plan> {
+    use horizon_items::blocks::Fluid;
+    let p = mob.position;
+    let origin = [p.x, p.y, p.z];
+    let mut heights = [f64::NAN; 17 * 17];
+    let (bx, by, bz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+    for i in 0..17 {
+        for j in 0..17 {
+            let x = bx + i as i32 - 8;
+            let z = bz + j as i32 - 8;
+            if !game.world.is_loaded_at(x, by, z) {
+                continue;
+            }
+            let mut open = 2;
+            let mut nearest = f64::INFINITY;
+            let mut best = f64::NAN;
+            for y in (by - 4..=by + 6).rev() {
+                let state = game.world.block(x, y, z);
+                let facts = game.res.facts().get(state);
+                let wet = facts.fluid != Fluid::None;
+                let shape = game.block_collision_shape([x, y, z]);
+                let bounds = shape.bounds();
+                if bounds.is_none() && !wet {
+                    open += 1;
+                    continue;
+                }
+                if open >= 2 {
+                    let top = y as f64 + bounds.map_or(1.0, |b| b.max_position().y);
+                    let gap = (top - p.y).abs();
+                    if gap < nearest {
+                        nearest = gap;
+                        best = if wet || facts.classes.iter().any(|c| c.ends_with("LeavesBlock")) {
+                            f64::NAN
+                        } else {
+                            top
+                        };
+                    }
+                }
+                open = 0;
+            }
+            heights[i * 17 + j] = best;
+        }
+    }
+    let own = 8 * 17 + 8;
+    if !heights[own].is_finite() || (heights[own] - p.y).abs() > 0.6 {
+        heights[own] = p.y;
+    }
+    let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
+    living_horizon::paths::Plan::choose(
+        living_horizon::paths::Ground { origin, heights },
+        mob.dims().0,
+        seed,
+    )
 }
 
 // Copies have no simulation tick. Advance only their visual pose; no world entity is moved.
@@ -141,6 +237,38 @@ fn idle(
     let (w, h, _) = mob.dims();
     let handover = (w + h + w) / 3.0 * 64.0 * scale;
     let away = 1.0 - living_horizon::motion::home(distance, handover);
+    mob.previous = mob.position;
+    mob.previous_yaw = mob.yaw;
+    mob.previous_body_yaw = mob.body_yaw;
+    if let Some(plan) = &picture.plan {
+        let pose = plan.sample(tick.wrapping_add(seed % 4000));
+        let anchor = plan.origin();
+        let target_x = anchor[0] + (pose.position[0] - anchor[0]) * f64::from(away);
+        let target_z = anchor[2] + (pose.position[2] - anchor[2]) * f64::from(away);
+        let dx = target_x - p.x;
+        let dz = target_z - p.z;
+        let d = dx.hypot(dz);
+        let next = plan.step_toward([p.x, p.y, p.z], [target_x, target_z]);
+        let step = if let Some([x, y, z]) = next {
+            mob.position.x = x;
+            mob.position.z = z;
+            mob.position.y += (y - mob.position.y) * 0.4;
+            (x - p.x).hypot(z - p.z)
+        } else {
+            0.0
+        };
+        let facing = if d > 0.02 {
+            (dz.atan2(dx).to_degrees() - 90.0) as f32
+        } else {
+            picture.anchor_yaw
+        };
+        let turn = (facing - mob.body_yaw + 180.0).rem_euclid(360.0) - 180.0;
+        mob.body_yaw += turn.clamp(-18.0, 18.0);
+        mob.yaw = mob.body_yaw;
+        let speed = (step * 4.0).min(1.0) as f32;
+        mob.limb_speed += (speed - mob.limb_speed) * 0.4;
+        mob.limb_position += mob.limb_speed;
+    }
     let target =
         mob.body_yaw + living_horizon::motion::glance(seed, tick.wrapping_add(seed % 4000)) * away;
     mob.head_yaw = living_horizon::motion::approach_degrees(mob.head_yaw, target);
@@ -244,14 +372,50 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 _ => {}
             }
             let id = uuid_words(entry.id);
-            if let Some(previous) = state.shared.get(&id) {
+            let previous = state
+                .shared
+                .get(&id)
+                .filter(|p| p.plan.is_some())
+                .or_else(|| state.memories.get(&id))
+                .or_else(|| state.shared.get(&id));
+            let mut plan = None;
+            let mut anchor_yaw = mob.body_yaw;
+            if let Some(previous) = previous {
                 mob.age = previous.mob.age;
                 mob.head_yaw = previous.mob.head_yaw;
                 mob.previous_head_yaw = previous.mob.previous_head_yaw;
                 mob.head_pitch = previous.mob.head_pitch;
                 mob.previous_head_pitch = previous.mob.previous_head_pitch;
+                plan = previous
+                    .plan
+                    .as_ref()
+                    .filter(|plan| {
+                        let a = plan.origin();
+                        (a[0] - x).hypot(a[2] - z) < 0.75 && (a[1] - y).abs() < 0.5
+                    })
+                    .cloned();
+                if plan.is_some() {
+                    mob.position = previous.mob.position;
+                    mob.previous = previous.mob.previous;
+                    mob.body_yaw = previous.mob.body_yaw;
+                    mob.previous_body_yaw = previous.mob.previous_body_yaw;
+                    mob.yaw = previous.mob.yaw;
+                    mob.previous_yaw = previous.mob.previous_yaw;
+                    mob.limb_position = previous.mob.limb_position;
+                    mob.limb_speed = previous.mob.limb_speed;
+                    mob.previous_limb_speed = previous.mob.previous_limb_speed;
+                    anchor_yaw = previous.anchor_yaw;
+                }
             }
-            state.shared.insert(id, Picture { mob, light: 240 });
+            state.shared.insert(
+                id,
+                Picture {
+                    anchor_yaw,
+                    mob,
+                    light: 240,
+                    plan,
+                },
+            );
         }
         if state.shared.len() > 2048 {
             if let Some(player) = &game.player {
@@ -314,7 +478,15 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             .iter()
             .find(|m| game.remote_player_name(m.id) == Some(player.name.as_str()))
             .and_then(|m| m.skin.clone());
-        pictures.insert(player.name, Picture { mob, light: 240 });
+        pictures.insert(
+            player.name,
+            Picture {
+                anchor_yaw: mob.body_yaw,
+                mob,
+                light: 240,
+                plan: None,
+            },
+        );
     }
     if offline {
         state.offline_players = pictures;
