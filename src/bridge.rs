@@ -1713,7 +1713,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             } else {
                 None
             };
-            let preserve_yaw = if offline && !changed { picture.mount.as_ref().filter(|old| match (&old.kind,&kind) { (MountKind::Mob(a),Some(MountKind::Mob(b))) => a.kind.id == b.kind.id, _ => false }).map(|m| m.yaw) } else { None };
+            let preserve_yaw = if offline && !changed { picture.mount.as_ref().filter(|old| match (&old.kind,&kind) { (MountKind::Mob(a),Some(MountKind::Mob(b))) => a.kind.id == b.kind.id, (MountKind::Boat(a),Some(MountKind::Boat(b))) => a == b, _ => false }).map(|m| m.yaw) } else { None };
             if offline && preserve_yaw.is_none() { picture.mount_life = None; }
             picture.mount = kind.map(|kind| PlayerMount {
                 kind,
@@ -1827,6 +1827,9 @@ fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
 }
 fn resting_collision(game: &Game<'_>, mob: &Mob, next: [f64;3], support: bool) -> bool {
     let (width, height, _) = mob.dims();
+    volume_collision(game,next,width,height,support,false)
+}
+fn volume_collision(game: &Game<'_>, next:[f64;3], width:f64, height:f64, support:bool, allow_water:bool) -> bool {
     living_horizon::resting::safe_step(
         |at, check| {
             use living_horizon::resting::Check;
@@ -1835,7 +1838,7 @@ fn resting_collision(game: &Game<'_>, mob: &Mob, next: [f64;3], support: bool) -
             }
             let state = game.world.block(at[0], at[1], at[2]);
             let facts = game.res.facts().get(state);
-            if facts.fluid != horizon_items::blocks::Fluid::None {
+            if facts.fluid != horizon_items::blocks::Fluid::None && !(allow_water && facts.fluid == horizon_items::blocks::Fluid::Water) {
                 return false;
             }
             let shape = game.block_collision_shape(at);
@@ -1864,6 +1867,38 @@ fn resting_collision(game: &Game<'_>, mob: &Mob, next: [f64;3], support: bool) -
         width,
         height,
     )
+}
+
+/// A loaded water surface close to the saved hull, including partial fluid heights.
+fn boat_surface(game: &Game<'_>, x:i32, z:i32, around:f64) -> Option<f64> {
+    if !around.is_finite() { return None; }
+    let y=around.floor() as i32;
+    ((y.saturating_sub(2))..=y.saturating_add(1)).filter_map(|y| {
+        if !game.world.is_loaded_at(x,y,z) || !game.world.is_loaded_at(x,y.saturating_add(1),z) { return None; }
+        let (height,_)=game.fluid_height_of(x,y,z,Some(horizon_items::blocks::Fluid::Water))?;
+        let surface=f64::from(y)+f64::from(height);
+        ((surface-around).abs()<=1.5).then_some(surface)
+    }).min_by(|a,b|(a-around).abs().total_cmp(&(b-around).abs()))
+}
+fn boat_water_plan(game:&Game<'_>,home:[f64;3], id:[i32;4]) -> Option<living_horizon::paths::Plan> {
+    let (bx,bz)=(home[0].floor() as i32,home[2].floor() as i32);
+    let surface=boat_surface(game,bx,bz,home[1])?;
+    let draft=surface-home[1]; if !(0.0..=1.5).contains(&draft) { return None; }
+    let mut heights=[f64::NAN;17*17];
+    for i in 0..17 { for j in 0..17 {
+        let x=bx+i as i32-8; let z=bz+j as i32-8;
+        if let Some(y)=boat_surface(game,x,z,surface) { if (y-surface).abs()<=0.2 { heights[i*17+j]=y-draft; } }
+    }}
+    let seed=((id[0] as u32 as u64)<<32)|id[3] as u32 as u64;
+    living_horizon::paths::Plan::choose(living_horizon::paths::Ground{origin:home,heights},0.9,seed)
+}
+fn boat_clear(game:&Game<'_>, p:[f64;3]) -> bool {
+    for (dx,dz) in [(0.,0.),(-0.45,-0.45),(-0.45,0.45),(0.45,-0.45),(0.45,0.45)] {
+        let x=(p[0]+dx).floor() as i32;let z=(p[2]+dz).floor() as i32;
+        let Some(y)=boat_surface(game,x,z,p[1]) else { return false };
+        if !(0.0..=1.5).contains(&(y-p[1])) { return false; }
+    }
+    volume_collision(game,p,0.9,0.6,false,true)
 }
 
 /// Highest safe support at or below an airborne figure, limited to loaded blocks.
@@ -2473,6 +2508,22 @@ fn tick_resting(
         }
         release_strike(&mut player.mob, &mut player.strike);
         if let Some(mount) = &mut player.mount {
+            if matches!(mount.kind,MountKind::Boat(_)) {
+                let life=player.mount_life.get_or_insert_with(|| {
+                    let home=living_horizon::boats::mount_position(anchor,mount.seat,mount.yaw);
+                    living_horizon::mounted::GroundMount::new(home,mount.yaw)
+                });
+                if life.needs_plan(tick) && *budget>0 {
+                    *budget-=1;let id=uuid_words(horizon_protocol::crypto::offline_uuid(name));
+                    life.set_plan(boat_water_plan(game,life.home(),id),tick);
+                }
+                let (w,h,_)=player.mob.dims();
+                if let Some(step)=life.step(current,mount.seat,tick,f64::from(living_horizon::offline_roam()),
+                    |p|boat_clear(game,p),|p|volume_collision(game,p,w,h,false,true)) {
+                    mount.yaw=step.yaw;player.motion.local_step(step.rider,step.yaw+mount.rider_yaw);
+                } else { player.motion.local_step(current,player.motion.head_yaw); }
+                return;
+            }
             if let MountKind::Mob(template) = &mount.kind {
                 let water = matches!(template.kind.category.as_str(), "water_creature" | "water_ambient" | "underground_water_creature" | "axolotls");
                 if !water && !template.no_gravity && template.kind.id != "minecraft:happy_ghast" {
