@@ -5,6 +5,7 @@ pub mod saucer_pass;
 pub mod daily;
 pub mod ghost;
 pub mod herobrine;
+pub mod waver;
 pub mod scene_range;
 pub mod perchers;
 pub mod gulls;
