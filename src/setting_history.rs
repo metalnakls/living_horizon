@@ -3,7 +3,7 @@ use std::{fs, io, path::Path};
 pub fn default_for(key: &str) -> Option<&'static str> {
     match key {
         "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
-        | "offline_players" | "offline_life" | "bird_flocks" | "bird_geese" | "bird_raptors" | "bird_bats" => Some("true"),
+        | "offline_players" | "offline_life" | "bird_flocks" | "bird_geese" | "bird_raptors" | "bird_bats" | "bird_parrots" => Some("true"),
         "offline_limit" => Some("256"),
         "offline_roam" => Some("50"),
         "bird_density" => Some("100"),
@@ -18,7 +18,7 @@ pub fn default_for(key: &str) -> Option<&'static str> {
 fn valid(key: &str, value: &str) -> bool {
     match key {
         "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
-        | "offline_players" | "offline_life" | "bird_flocks" | "bird_geese" | "bird_raptors" | "bird_bats" => {
+        | "offline_players" | "offline_life" | "bird_flocks" | "bird_geese" | "bird_raptors" | "bird_bats" | "bird_parrots" => {
             matches!(value, "true" | "false")
         }
         "offline_roam" | "offline_limit" | "bird_density" | "bird_distance" | "bird_height"

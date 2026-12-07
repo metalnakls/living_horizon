@@ -6,9 +6,12 @@ pub enum Species {
     Starling,
     Goose,
     Raptor,
+    Parrot,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Bird {
+    pub id: u64,
+    pub variant: u8,
     pub position: [f64; 3],
     pub previous: [f64; 3],
     pub yaw: f32,
@@ -18,6 +21,8 @@ pub struct Bird {
     pub species: Species,
 }
 struct Flyer {
+    id: u64,
+    variant: u8,
     back: f64,
     side: f64,
     rise: f64,
@@ -81,6 +86,7 @@ pub struct Options {
     pub geese: bool,
     pub raptors: bool,
     pub bats: bool,
+    pub parrots: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -93,13 +99,14 @@ impl Default for Options {
             geese: true,
             raptors: true,
             bats: true,
+            parrots: true,
         }
     }
 }
 /// A world-scoped ambience. All figures remain outside the game's entity lists.
 pub struct Sky {
     random: Random,
-    cooldown: [u32; 2],
+    cooldown: [u32; 3],
     flocks: Vec<Flock>,
     thermals: Vec<Thermal>,
     raptor_cooldown: u32,
@@ -110,7 +117,7 @@ pub struct Sky {
 impl Sky {
     pub fn new(seed: u64) -> Self {
         let mut random = Random(seed);
-        let cooldown = [random.integer(500), random.integer(1400)];
+        let cooldown = [random.integer(500), random.integer(1400), random.integer(2400)];
         let raptor_cooldown = random.integer(900);
         Self {
             random,
@@ -158,7 +165,7 @@ impl Sky {
             }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
-            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors } {
+            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots } {
                 let positions: Vec<_> = f
                     .birds
                     .iter()
@@ -244,13 +251,15 @@ impl Sky {
                 self.thermals.push(Thermal {center,wind,age:0,stay,birds,departure:None});
             }
         }
-        for (i, species) in [Species::Starling, Species::Goose].into_iter().enumerate() {
+        for (i, species) in [Species::Starling, Species::Goose, Species::Parrot].into_iter().enumerate() {
             self.cooldown[i] = self.cooldown[i].saturating_sub(1);
             if self.cooldown[i] != 0 {
                 continue;
             }
             let (limit, pace) = if species == Species::Goose {
                 (1, 1400)
+            } else if species == Species::Parrot {
+                (1, 2400)
             } else {
                 (2, 500)
             };
@@ -264,7 +273,7 @@ impl Sky {
             let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
-                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors }
+                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots }
                 || self
                     .flocks
                     .iter()
@@ -309,6 +318,7 @@ impl Sky {
                 0.5 + r.unit() * 0.6
             };
             let span = span * self.options.size;
+            let variant = if species == Species::Parrot && r.integer(4) == 0 { r.integer(5) as u8 } else { 4 };
             let mut birds = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let (back, side, rise) = if species == Species::Goose {
@@ -330,6 +340,8 @@ impl Sky {
                     )
                 };
                 birds.push(Flyer {
+                    id: r.next(),
+                    variant,
                     back,
                     side,
                     rise,
@@ -354,7 +366,7 @@ impl Sky {
             f.birds.iter().enumerate().map(move |(i, b)| {
                 let t = f64::from(f.age);
                 let glide = f.departure.is_none()
-                    && f.species == Species::Starling
+                    && (f.species == Species::Starling || f.species == Species::Parrot)
                     && ((f.age + (b.phase * 40.0) as u32) / 30) % 3 == 2;
                 let wing = if glide {
                     8.0
@@ -386,10 +398,11 @@ impl Sky {
                     ),
                 };
                 Bird {
+                    id: b.id, variant: b.variant,
                     position: keep_clear(position, self.viewer, self.eye_height),
                     previous: keep_clear(previous, self.viewer, self.eye_height),
                     yaw,
-                    span: b.span * scale,
+                    span: if f.species == Species::Parrot { self.options.size.max(1.) as f32 * scale } else { b.span * scale },
                     wing,
                     bank: 0.,
                     species: f.species,
@@ -402,7 +415,7 @@ impl Sky {
                 None=>(b.position,b.previous,b.yaw,b.bank,1.),
             };
             let glide=(t.age+(b.phase as u32)*7)%220>35;
-            Bird { position:keep_clear(position,self.viewer,self.eye_height),previous:keep_clear(previous,self.viewer,self.eye_height),yaw,bank,span:b.span*scale,wing:if glide {8.} else {5.+(f64::from(t.age)*0.28+b.phase).sin() as f32*38.},species:Species::Raptor }
+            Bird { id: 0, variant: 0, position:keep_clear(position,self.viewer,self.eye_height),previous:keep_clear(previous,self.viewer,self.eye_height),yaw,bank,span:b.span*scale,wing:if glide {8.} else {5.+(f64::from(t.age)*0.28+b.phase).sin() as f32*38.},species:Species::Raptor }
         }));
         flocks.chain(thermals)
     }
@@ -451,7 +464,7 @@ mod tests {
     use super::*;
     #[test]
     fn species_switches_stop_new_groups_and_scatter_existing_ones() {
-        let mut sky=Sky::new(17); sky.cooldown=[1,1]; sky.raptor_cooldown=1;
+        let mut sky=Sky::new(17); sky.cooldown=[1,1,2400]; sky.raptor_cooldown=1;
         sky.tick([0.,64.,0.],1.62,63.,true,false,300.);
         assert_eq!(sky.flocks.len(),2); assert_eq!(sky.thermals.len(),1);
         sky.configure(Options { raptors:false, ..Options::default() });
@@ -504,6 +517,20 @@ mod tests {
                 <= 1
         );
         assert!(sky.birds().count() > 0);
+    }
+    #[test]
+    fn parrots_spawn_as_one_flock_and_scatter_when_disabled() {
+        let mut sky=Sky::new(21); sky.cooldown=[500,1400,1];
+        sky.tick([0.,80.,0.],1.62,63.,true,false,300.);
+        let flock=sky.flocks.iter().find(|f| f.species==Species::Parrot).unwrap();
+        assert!((3..=14).contains(&flock.birds.len()));
+        assert!(flock.birds.iter().all(|b| b.variant==flock.birds[0].variant));
+        assert!(sky.birds().any(|b|b.species==Species::Parrot));
+        sky.configure(Options { parrots:false, ..Options::default() });
+        sky.tick([0.,80.,0.],1.62,63.,true,false,300.);
+        assert!(sky.flocks.iter().find(|f|f.species==Species::Parrot).unwrap().departure.is_some());
+        for _ in 0..120 { sky.tick([0.,80.,0.],1.62,63.,true,false,300.); }
+        assert!(!sky.flocks.iter().any(|f|f.species==Species::Parrot));
     }
     #[test]
     fn density_zero_prevents_new_flocks() {

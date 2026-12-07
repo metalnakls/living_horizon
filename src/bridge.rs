@@ -147,6 +147,7 @@ struct State {
     sky: living_horizon::birds::Sky,
     bats: living_horizon::bats::Bats,
     bat_mobs: HashMap<u64,Mob>,
+    parrot_mobs: HashMap<u64,Mob>,
     last_player_news: Option<u64>,
     path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
@@ -220,6 +221,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 sky: living_horizon::birds::Sky::new(seed as u64),
                 bats: living_horizon::bats::Bats::new(seed as u64),
                 bat_mobs: HashMap::new(),
+                parrot_mobs: HashMap::new(),
                 last_player_news: None,
                 path_retry: HashMap::new(),
                 memories: Memories::new(2048),
@@ -255,7 +257,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
             state.bats.clear();
-            state.bat_mobs.clear();
+            state.bat_mobs.clear(); state.parrot_mobs.clear();
         } else if state.world.1 == "minecraft:overworld" {
             let options = living_horizon::bird_options();
             state.sky.configure(options);
@@ -271,6 +273,19 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 raining,
                 options.distance,
             );
+            if let Some(kind)=game.res.mob_types().get("minecraft:parrot").cloned() {
+                let figures:Vec<_>=state.sky.birds().filter(|b|b.species==living_horizon::birds::Species::Parrot).collect();
+                let live:HashSet<_>=figures.iter().map(|b|b.id).collect();
+                state.parrot_mobs.retain(|id,_|live.contains(id));
+                for b in figures {
+                    let mob=state.parrot_mobs.entry(b.id).or_insert_with(|| Mob::new_remote(u32::MAX,kind.clone(),horizon_core::geometry::Vec3::new(b.position[0],b.position[1],b.position[2]),b.yaw));
+                    mob.previous=horizon_core::geometry::Vec3::new(b.previous[0],b.previous[1],b.previous[2]);
+                    mob.position=horizon_core::geometry::Vec3::new(b.position[0],b.position[1],b.position[2]);
+                    mob.previous_yaw=mob.yaw; mob.yaw=b.yaw; mob.previous_body_yaw=mob.body_yaw; mob.body_yaw=b.yaw;
+                    mob.extra.variant=b.variant; mob.extra.model_scale=b.span.max(0.001); mob.on_ground=false;
+                    horizon_client::mobs::parrot::flap(mob);
+                }
+            } else { state.parrot_mobs.clear(); }
             let eye=game.player.as_ref().map_or(1.62,|p| f64::from(p.dimensions.eye_height));
             state.bats.tick([viewer.x,viewer.y,viewer.z],eye,day<12000,options.distance,options.density,options.bats,|x,z,y|bat_ceiling(game,x,z,y));
             if let Some(kind)=game.res.mob_types().get("minecraft:bat").cloned() {
@@ -286,7 +301,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                     horizon_client::mobs::bat::setup_animation_states(mob);
                 }
             } else { state.bat_mobs.clear(); }
-        } else { state.sky.clear(); state.bats.clear(); state.bat_mobs.clear(); }
+        } else { state.sky.clear(); state.bats.clear(); state.bat_mobs.clear(); state.parrot_mobs.clear(); }
         if state.tick % 100 == 0 {
             persist_offline(state, false);
         }
@@ -3491,14 +3506,14 @@ fn draw_birds(
     let uv = [u, v, u, v];
     let mut poses = Poses::pooled();
     BIRD_MODELS.with(|models| {
-        for bird in state.sky.birds() {
+        for bird in state.sky.birds().filter(|b| b.species != Species::Parrot) {
             let p = glam::DVec3::from_array(bird.previous)
                 .lerp(glam::DVec3::from_array(bird.position), alpha)
                 - camera;
             if p.length_squared() > living_horizon::bird_options().distance.powi(2) {
                 continue;
             }
-            let model = &models[match bird.species { Species::Starling=>0,Species::Goose=>1,Species::Raptor=>2 }];
+            let model = &models[match bird.species { Species::Starling=>0,Species::Goose=>1,Species::Raptor=>2,Species::Parrot=>unreachable!() }];
             let model_scale=if bird.species==Species::Raptor {16./26.} else {1.};
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((-bird.yaw).to_radians())
@@ -3722,6 +3737,7 @@ pub(super) fn draw(
             .map(|(_, mob, light)| (mob, light))
             .chain(mount_mobs.iter().map(|(_, mob, light)| (mob, *light)))
             .chain(state.bat_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
+            .chain(state.parrot_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
             .chain(players)
         {
             let start = out.len();

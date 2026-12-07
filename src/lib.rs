@@ -117,6 +117,7 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
     if let Some(v) = host.setting_bool("bird_geese") { options.geese = v; }
     if let Some(v) = host.setting_bool("bird_raptors") { options.raptors = v; }
     if let Some(v) = host.setting_bool("bird_bats") { options.bats = v; }
+    if let Some(v) = host.setting_bool("bird_parrots") { options.parrots = v; }
     BIRD_OPTIONS.set(options);
     let mut limits = DISTANCES.get();
     if let Some(v) = host.setting_f64("mob_distance") {
@@ -156,6 +157,7 @@ impl mod_api::Hooks for LivingHorizon {
             ("bird_geese","living_horizon.setting.bird_geese"),
             ("bird_raptors","living_horizon.setting.bird_raptors"),
             ("bird_bats","living_horizon.setting.bird_bats"),
+            ("bird_parrots","living_horizon.setting.bird_parrots"),
         ] { let _ = registrar.register_setting(mod_api::SettingSpec::toggle(key,label,true)); }
         for (key, label, min, max, default) in [
             (
