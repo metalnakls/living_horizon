@@ -117,6 +117,17 @@ pub fn interesting(name: &str) -> bool {
     )
 }
 
+/// Fires and furnaces the original treats as evening gathering places.
+pub fn hearth(name: &str) -> bool {
+    matches!(name.strip_prefix("minecraft:").unwrap_or(name),
+        "campfire" | "soul_campfire" | "furnace" | "blast_furnace" | "smoker")
+}
+
+/// Evening begins at 11000 and ends when the player starts seeking a bed.
+pub fn evening(day_time: i64, night: bool) -> bool {
+    !night && day_time.rem_euclid(24000) >= 11000
+}
+
 #[derive(Clone)]
 pub struct Visit {
     pub target: [i32; 3],
@@ -133,6 +144,15 @@ pub fn shelters(name: &str) -> bool {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     ((z ^ (z >> 31)) as i64).rem_euclid(10) < 6
+}
+
+#[derive(Clone)]
+pub struct WarmJourney {
+    pub hearth: [i32; 3],
+    pub spot: [i32; 3],
+    pub route: Vec<[f64; 3]>,
+    pub cursor: usize,
+    pub until: u64,
 }
 
 #[derive(Clone)]
@@ -154,6 +174,9 @@ pub struct BedJourney {
 #[derive(Clone)]
 pub struct Resting {
     pub anchor: [f64; 3],
+    pub warm: Option<WarmJourney>,
+    pub warm_request: bool,
+    pub warm_retry: u64,
     pub shelter: Option<ShelterJourney>,
     pub shelter_retry: u64,
     pub bed: Option<BedJourney>,
@@ -169,6 +192,9 @@ impl Resting {
     pub fn new(anchor: [f64; 3]) -> Self {
         Self {
             anchor,
+            warm: None,
+            warm_request: false,
+            warm_retry: 0,
             shelter: None,
             shelter_retry: 0,
             bed: None,
@@ -186,6 +212,9 @@ impl Resting {
         let changed = (0..3).any(|i| (anchor[i] - self.anchor[i]).abs() > 0.01);
         if changed {
             self.anchor = anchor;
+            self.warm = None;
+            self.warm_request = false;
+            self.warm_retry = 0;
             self.shelter = None;
             self.shelter_retry = 0;
             self.bed = None;
@@ -233,6 +262,17 @@ impl Resting {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evening_hearths_match_the_source_set_and_time_window() {
+        use super::{evening, hearth};
+        for block in ["campfire", "soul_campfire", "furnace", "blast_furnace", "smoker"] { assert!(hearth(block)); }
+        assert!(!hearth("minecraft:crafting_table"));
+        assert!(!evening(10999, false));
+        assert!(evening(11000, false));
+        assert!(!evening(13000, true));
+        assert!(evening(35000, false));
+    }
+
     use super::*;
     use crate::paths::Ground;
     #[test]

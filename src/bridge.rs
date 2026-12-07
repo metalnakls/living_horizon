@@ -101,6 +101,8 @@ struct LongSurvey {
     targets: Vec<[i32; 3]>,
     covers: Vec<[i32; 3]>,
     seeking_cover: bool,
+    seeking_warm: bool,
+    hearths: Vec<([i32; 3], [i32; 3])>,
 }
 
 struct State {
@@ -277,11 +279,13 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         let mut claimed: HashSet<[i32; 3]> = state.offline_players.values()
             .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
+        let mut warm_claimed: HashSet<[i32; 3]> = state.offline_players.values()
+            .filter_map(|p| p.resting.as_ref()?.warm.as_ref().map(|w| w.spot)).collect();
         let gazed = gaze_target(game, state);
         for (name, player) in &mut state.offline_players {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
-            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed,
+            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed, &mut warm_claimed,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
             let watched = gazed.as_ref().is_some_and(|(target, _)| target == name);
@@ -2165,6 +2169,7 @@ fn tick_resting(
     guard_scan: bool,
     budget: &mut usize,
     claimed: &mut HashSet<[i32; 3]>,
+    warm_claimed: &mut HashSet<[i32; 3]>,
     survey_queue: &mut living_horizon::survey::Queue,
     survey_job: &mut Option<LongSurvey>,
 ) {
@@ -2184,11 +2189,16 @@ fn tick_resting(
         current[2].floor() as i32,
     );
     let night = (12542..=23459).contains(&game.world.day_time.rem_euclid(24000));
+    let evening = living_horizon::resting::evening(game.world.day_time, night);
     let raining = game.weather_levels(1.0).0 > 0.2 && game.can_have_weather();
     let sheltering = raining && living_horizon::resting::shelters(name);
     let wet = sheltering && game.raining_at(crate::game::BlockPos::new(current[0].floor() as i32, (current[1] + 1.62).floor() as i32, current[2].floor() as i32));
     if !enabled || !loaded || player.reported_riding || !sheltering { resting.shelter = None; }
     if sheltering && wet { resting.visit = None; }
+    if !enabled || !loaded || player.reported_riding || night || sheltering {
+        if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
+        resting.warm_request = false;
+    }
     let valid_bed = resting
         .bed
         .as_ref()
@@ -2267,6 +2277,8 @@ fn tick_resting(
         player.mob.extra.ints[1] = 0;
         resting.visit = None;
         resting.shelter = None;
+        if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
+        resting.warm_request = false;
         return;
     }
     if let Some(strike) = &player.strike {
@@ -2287,6 +2299,8 @@ fn tick_resting(
             player.mob.extra.passenger = false;
             resting.visit = None;
             resting.shelter = None;
+            if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
+            resting.warm_request = false;
             let yaw = (-(from[0] - current[0]))
                 .atan2(from[2] - current[2])
                 .to_degrees() as f32;
@@ -2302,10 +2316,12 @@ fn tick_resting(
                 || job.anchor != anchor
                 || job.night != night
                 || job.seeking_cover != sheltering
+                || job.seeking_warm != (resting.warm_request && evening && !sheltering)
                 || job.radius != living_horizon::offline_roam()
         }) || resting.bed.is_some()
             || resting.visit.is_some()
-            || resting.shelter.is_some();
+            || resting.shelter.is_some()
+            || resting.warm.is_some();
         if invalid {
             *survey_job = None;
             survey_queue.finish(name);
@@ -2323,6 +2339,8 @@ fn tick_resting(
                     targets: Vec::new(),
                     covers: Vec::new(),
                     seeking_cover: sheltering,
+                    seeking_warm: resting.warm_request && evening && !sheltering,
+                    hearths: Vec::new(),
                 });
             }
             if let Some(job) = survey_job.as_mut() {
@@ -2333,6 +2351,19 @@ fn tick_resting(
                         if let Some(y) = height {
                             let at = [x, y.floor() as i32, z];
                             if covered(game, at) { job.covers.push(at); }
+                        }
+                    }
+                    if job.seeking_warm && job.hearths.len() < 4096 {
+                        if let Some(y) = height {
+                            let spot = [x, y.floor() as i32, z];
+                            if !warm_claimed.contains(&spot) {
+                                for [dx,dz] in [[1,0],[-1,0],[0,1],[0,-1]] {
+                                    let at = [x+dx, spot[1], z+dz];
+                                    if game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name) {
+                                        job.hearths.push((spot,at)); break;
+                                    }
+                                }
+                            }
                         }
                     }
                     if game.world.is_loaded_at(x, by, z) && job.targets.len() < 4096 {
@@ -2372,7 +2403,7 @@ fn tick_resting(
                             }
                         })
                         .collect();
-                    let normal = if night || !job.seeking_cover { job.ground.route_to_any(current, &targets) } else { None };
+                    let normal = if night || (!job.seeking_cover && !job.seeking_warm) { job.ground.route_to_any(current, &targets) } else { None };
                     if let Some((index, route)) = normal {
                         let target = targets[index];
                         if night {
@@ -2401,6 +2432,16 @@ fn tick_resting(
                                 until: 0,
                             });
                         }
+                    }
+                    if job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
+                        let hearths: Vec<_> = job.hearths.iter().copied().filter(|(spot,at)| !warm_claimed.contains(spot) && game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name)).collect();
+                        let spots: Vec<_> = hearths.iter().map(|(spot,_)| *spot).collect();
+                        if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
+                            let (spot, hearth) = hearths[index];
+                            warm_claimed.insert(spot);
+                            resting.warm = Some(living_horizon::resting::WarmJourney { hearth, spot, route, cursor: 0, until: 0 });
+                        }
+                        resting.warm_request = false;
                     }
                     if job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
                         let covers: Vec<_> = job.covers.iter().copied().filter(|at| covered(game, *at)).collect();
@@ -2511,7 +2552,33 @@ fn tick_resting(
     }
     let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
     let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
-    if resting.visit.is_none() && tick >= resting.visit_retry {
+    if let Some(warm) = &mut resting.warm {
+        let [x,y,z] = warm.hearth;
+        if !game.world.is_loaded_at(x,y,z) || !living_horizon::resting::hearth(&game.res.facts().get(game.world.block(x,y,z)).name) {
+            warm_claimed.remove(&warm.spot); resting.warm = None;
+        } else {
+            player.mob.extra.passenger = false;
+            while warm.cursor < warm.route.len() {
+                let target = warm.route[warm.cursor]; let dx = target[0]-current[0]; let dz = target[2]-current[2]; let dist = dx.hypot(dz);
+                if dist < 0.02 { warm.cursor += 1; continue; }
+                let amount = dist.min(0.11); let next = [current[0]+dx/dist*amount,target[1],current[2]+dz/dist*amount];
+                if within_roam(next, anchor) && safe_resting_step(game, &player.mob, next) { player.motion.local_step(next, (-dx).atan2(dz).to_degrees() as f32); }
+                else { warm_claimed.remove(&warm.spot); resting.warm = None; }
+                return;
+            }
+            if warm.until == 0 { warm.until = tick.saturating_add(300 + seed % 300); }
+            if tick >= warm.until { warm_claimed.remove(&warm.spot); resting.warm = None; return; }
+            let dx = f64::from(x)+0.5-current[0]; let dz = f64::from(z)+0.5-current[2];
+            player.motion.local_step(current,(-dx).atan2(dz).to_degrees() as f32); return;
+        }
+    }
+    if evening && !sheltering && resting.visit.is_none() && !resting.warm_request && tick >= resting.warm_retry {
+        resting.warm_retry = tick.saturating_add(160);
+        let mut roll = seed ^ tick.wrapping_mul(0x9e3779b97f4a7c15);
+        roll ^= roll >> 30; roll = roll.wrapping_mul(0xbf58476d1ce4e5b9); roll ^= roll >> 27; roll = roll.wrapping_mul(0x94d049bb133111eb); roll ^= roll >> 31;
+        if roll % 100 < 60 { resting.warm_request = true; survey_queue.request(name); }
+    }
+    if !resting.warm_request && resting.visit.is_none() && tick >= resting.visit_retry {
         // The source chooses looking at a workstation in nine of one hundred idle rolls.
         resting.visit_retry = tick.saturating_add(160);
         let mut roll = seed ^ tick.wrapping_mul(0x9e3779b97f4a7c15);
