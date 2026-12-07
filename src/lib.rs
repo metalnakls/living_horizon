@@ -343,10 +343,10 @@ pub fn distant_sight(root:&std::path::Path,dimension:&str,remote:bool,eye:[f64;3
 }
 
 /// An exposed full-resolution surface supplied by a compatible optional terrain mod.
-pub type SurfaceQuery = fn(&std::path::Path, &str, bool, i32, i32) -> Option<(u32,i32)>;
+pub type SurfaceQuery = fn(&std::path::Path, &str, bool, i32, i32) -> Option<(u32,i32,u16)>;
 thread_local! { static SURFACE_QUERY: Cell<Option<SurfaceQuery>> = const { Cell::new(None) }; }
 pub fn set_surface_query(query:Option<SurfaceQuery>) {SURFACE_QUERY.set(query);}
-pub fn distant_surface(root:&std::path::Path,dimension:&str,remote:bool,x:i32,z:i32)->Option<(u32,i32)> {
+pub fn distant_surface(root:&std::path::Path,dimension:&str,remote:bool,x:i32,z:i32)->Option<(u32,i32,u16)> {
     SURFACE_QUERY.get()?(root,dimension,remote,x,z)
 }
 
