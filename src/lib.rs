@@ -7,6 +7,7 @@ pub mod ghost;
 pub mod herobrine;
 pub mod waver;
 pub mod bigfoot;
+pub mod ghost_boat;
 pub mod scene_range;
 pub mod perchers;
 pub mod gulls;

@@ -146,6 +146,7 @@ struct GhostSearch { job:living_horizon::SightJob, figures:Vec<living_horizon::g
 struct WaverSearch { points:Vec<[f64;3]>, visible:Vec<bool>, far:Vec<usize>, cursor:usize, job:Option<living_horizon::SightJob>, eye:[f64;3], started:u64 }
 struct ForestRoute {start:[f64;3],direction:[f64;2],heights:[f64;7],sight:[bool;7],distance:f64}
 struct ForestSearch {routes:Vec<ForestRoute>,far:Vec<(usize,usize)>,cursor:usize,job:Option<living_horizon::SightJob>,eye:[f64;3],started:u64,walk:u32}
+struct GhostBoatSearch {points:Vec<[f64;3]>,visible:Vec<bool>,far:Vec<usize>,cursor:usize,job:Option<living_horizon::SightJob>,eye:[f64;3],started:u64}
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -169,6 +170,9 @@ struct State {
     bigfoot:Option<living_horizon::bigfoot::Bigfoot>,
     forest_search:Option<ForestSearch>,
     bigfoot_idle:u32,
+    ghost_boat:Option<living_horizon::ghost_boat::GhostBoat>,
+    ghost_boat_search:Option<GhostBoatSearch>,
+    ghost_boat_idle:u32,
     ufo_idle:u32,
     ufo_random:u64,
     sky: living_horizon::birds::Sky,
@@ -270,6 +274,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 bigfoot:None,
                 forest_search:None,
                 bigfoot_idle:0,
+                ghost_boat:None,
+                ghost_boat_search:None,
+                ghost_boat_idle:0,
                 ufo_idle:0,
                 ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
                 sky: living_horizon::birds::Sky::new(seed as u64),
@@ -399,6 +406,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         tick_herobrine(game,state,viewer);
         tick_waver(game,state,viewer);
         tick_bigfoot(game,state,viewer);
+        tick_ghost_boat(game,state,viewer);
         for (name, player) in &mut state.online_players {
             animate_player(player);
             resolve_skin(game, name, player);
@@ -670,7 +678,7 @@ fn tick_ufo(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3,
         if f.cow_y>f.ground[1] && f.cow_visible {scene.cow.body_yaw+=2.5;scene.cow.head_yaw=scene.cow.body_yaw;scene.cow.yaw=scene.cow.body_yaw;}scene.cow.age=scene.cow.age.saturating_add(1);return;
     }
     state.ufo_idle=state.ufo_idle.saturating_add(1);
-    if state.ufo_idle<=1200 || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(1)) {return;}
+    if state.ufo_idle<=1200 || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(1)) {return;}
     let chance=if game.dark_outside(){36000}else{108000};if ufo_random(state)%chance!=0 {return;}state.ufo_idle=0;
     let active=state.last_player_news.is_some_and(|last|state.tick.saturating_sub(last)<60);
     let shared=state.shared.iter().filter(|(id,_)|active && !live.contains(*id));
@@ -688,7 +696,7 @@ fn scene_unit(state:&mut State)->f64 {(ufo_random(state)>>11) as f64/((1u64<<53)
 fn tick_saucer_pass(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
     if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.pass=None;return;}
     let v=[viewer.x,viewer.y,viewer.z];if let Some(pass)=state.pass.as_mut() {if !pass.tick(v,1000.) {state.pass=None;}return;}
-    state.pass_idle=state.pass_idle.saturating_add(1);if state.pass_idle<=2400 || state.ufo.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(2)) {return;}
+    state.pass_idle=state.pass_idle.saturating_add(1);if state.pass_idle<=2400 || state.ufo.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(2)) {return;}
     let chance=if game.dark_outside(){144000}else{432000};if ufo_random(state)%chance!=0 {return;}state.pass_idle=0;
     let look=scene_unit(state)*std::f64::consts::TAU;let ahead=200.+scene_unit(state)*200.;let side=if ufo_random(state)&1==0 {1.}else{-1.};let height=110.+scene_unit(state)*70.;
     let gaussian=(-2.*(1.-scene_unit(state)).ln()).sqrt()*(scene_unit(state)*std::f64::consts::TAU).cos();let stop=gaussian*60.;let hover=40+(ufo_random(state)%40) as u32;let turn=(if ufo_random(state)&1==0 {1.}else{-1.})*(0.4+scene_unit(state)*0.8);let up=0.08+scene_unit(state)*0.12;
@@ -875,7 +883,7 @@ fn tick_bigfoot(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::V
         if !scene_drawn(game,v,route.start){return;}let Some(figure)=living_horizon::bigfoot::Bigfoot::begin(route.start,route.direction,route.heights,route.sight,search.walk) else{return;};
         let roll=ufo_random(state) as u32;let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.bigfoot=Some(figure);return;
     }
-    state.bigfoot_idle=state.bigfoot_idle.saturating_add(1);if state.bigfoot_idle<=6000 || state.ufo.is_some() || state.pass.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(6)) || ufo_random(state)%108000!=0 {return;}state.bigfoot_idle=0;
+    state.bigfoot_idle=state.bigfoot_idle.saturating_add(1);if state.bigfoot_idle<=6000 || state.ufo.is_some() || state.pass.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(6)) || ufo_random(state)%108000!=0 {return;}state.bigfoot_idle=0;
     let reach=(f64::from(game.terrain_distance().max(0))*16.).min(400.);if reach<=30. {return;}let walk=220+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.075;let mut routes=Vec::new();let mut far=Vec::new();
     for w in 0..64 {let angle=scene_unit(state)*std::f64::consts::TAU;let distant=w<48 && reach>80.;let (near,limit)=if distant {(80.,reach)}else{(30.,reach.min(80.))};if limit<=near {continue;}let distance=near+scene_unit(state)*(limit-near);let side=if ufo_random(state)&1==0 {1.}else{-1.};let direction=[angle.cos()*side,angle.sin()*side];let x=v[0]-angle.sin()*distance-direction[0]*8.;let z=v[2]+angle.cos()*distance-direction[1]*8.;
         let mut heights=[0.;7];let mut sight=[false;7];let mut unknown=Vec::new();let mut forest=0;let mut valid=true;
@@ -883,6 +891,37 @@ fn tick_bigfoot(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::V
         if !valid || forest<4 {continue;}let i=routes.len();routes.push(ForestRoute{start:[x,heights[0],z],direction,heights,sight,distance});for k in unknown {far.push((i,k));}
     }
     if !routes.is_empty(){state.forest_search=Some(ForestSearch{routes,far,cursor:0,job:None,eye,started:state.tick,walk});}
+}
+/// A loaded or remembered exposed water column, with unknown left unavailable.
+fn scene_water(game:&Game<'_>,x:i32,z:i32,hint:f64)->Option<f64> {
+    if game.world.is_loaded_at(x,hint.floor() as i32,z) {let top=game.rain_height(x,z);let y=top.checked_sub(1)?;if !game.world.is_loaded_at(x,y,z){return None;}return (game.res.facts().get(game.world.block(x,y,z)).fluid==horizon_items::blocks::Fluid::Water).then_some(f64::from(top));}
+    let (state,top)=living_horizon::distant_water(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),x,z)?;
+    (game.res.facts().get(horizon_world::registry::BlockStateId(state)).fluid==horizon_items::blocks::Fluid::Water).then_some(f64::from(top))
+}
+fn tick_ghost_boat(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
+    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ghost_boat=None;if state.ghost_boat_search.as_ref().is_some_and(|s|s.job.as_ref().is_none_or(|j|j.is_finished())){state.ghost_boat_search=None;}return;}
+    let v=[viewer.x,viewer.y,viewer.z];let Some((eye,direction))=game.aim() else{return;};
+    if let Some(boat)=state.ghost_boat.as_mut() {let p=boat.frame().position;let target=[p[0],p[1]+1.,p[2]];let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
+        let alive=boat.tick(v,scene_drawn(game,v,p),!game.dark_outside(),looked,|x,z| {let xi=x.floor() as i32;let zi=z.floor() as i32;if game.world.is_loaded_at(xi,p[1].floor() as i32,zi){scene_water(game,xi,zi,p[1]).is_some()}else{true}});if !alive {state.ghost_boat=None;}return;
+    }
+    if state.ghost_boat_search.is_some() {let mut search=state.ghost_boat_search.take().unwrap();
+        if let Some(job)=search.job.take() {if !job.is_finished(){search.job=Some(job);state.ghost_boat_search=Some(search);return;}let Ok(results)=job.join() else{return;};let count=(search.far.len()-search.cursor).min(96);for i in 0..count{search.visible[search.far[search.cursor+i]]=results.get(i)==Some(&Some(true));}search.cursor+=count;}
+        if state.tick.saturating_sub(search.started)>400 || !game.dark_outside() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(7)) || (0..3).map(|i|(eye[i]-search.eye[i]).powi(2)).sum::<f64>()>4. {return;}
+        if search.cursor<search.far.len() {let end=(search.cursor+96).min(search.far.len());let targets=search.far[search.cursor..end].iter().map(|&i|{let p=search.points[i];[p[0],p[1]+0.8,p[2]]}).collect();let start=(f64::from(game.effective_render_distance().max(0))*16.-16.).max(2.);
+            if let Some(job)=living_horizon::distant_sight(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),search.eye,targets,start,1.){search.job=Some(job);}else{search.cursor=search.far.len();}state.ghost_boat_search=Some(search);return;
+        }
+        let choices:Vec<_>=search.points.iter().zip(&search.visible).filter_map(|(p,seen)|(*seen && scene_drawn(game,v,*p) && ghost_sight(game,eye,[p[0],p[1]+0.8,p[2]])).then_some(*p)).collect();if choices.is_empty(){return;}let index=(ufo_random(state) as usize)%choices.len();let p=choices[index];
+        let angle=scene_unit(state)*std::f64::consts::TAU;let direction=[angle.sin(),angle.cos()];let yaw=(scene_unit(state)*360.) as f32;let turn=(0.05+scene_unit(state)*0.1) as f32*if ufo_random(state)&1==0 {1.}else{-1.};
+        let Some(boat)=living_horizon::ghost_boat::GhostBoat::begin(p,direction,yaw,turn,false) else{return;};let roll=ufo_random(state) as u32;let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost_boat=Some(boat);return;
+    }
+    state.ghost_boat_idle=state.ghost_boat_idle.saturating_add(1);if state.ghost_boat_idle<=6000 || !game.dark_outside() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(7)) || ufo_random(state)%96000!=0{return;}state.ghost_boat_idle=0;
+    let reach=(f64::from(game.terrain_distance().max(0))*16.).min(400.);if reach<=50. {return;}let mut points=Vec::new();let mut visible=Vec::new();let mut far=Vec::new();
+    for _ in 0..84 {let angle=scene_unit(state)*std::f64::consts::TAU;let distance=50.+scene_unit(state)*(reach-50.);let x=(v[0]-angle.sin()*distance).floor() as i32;let z=(v[2]+angle.cos()*distance).floor() as i32;let mut center=None;let mut open=true;
+        for (dx,dz) in [(0,0),(4,0),(-4,0),(0,4),(0,-4)] {let Some(y)=scene_water(game,x+dx,z+dz,v[1]) else{open=false;break;};if !scene_drawn(game,v,[f64::from(x+dx),y,f64::from(z+dz)]) {open=false;break;}if dx==0 && dz==0{center=Some(y);}}
+        let Some(y)=center.filter(|_|open) else{continue;};let p=[f64::from(x)+0.5,y,f64::from(z)+0.5];if !ghost_sight(game,eye,[p[0],p[1]+0.8,p[2]]) {continue;}
+        let loaded=game.world.is_loaded_at(x,y.floor() as i32,z);let i=points.len();points.push(p);visible.push(loaded);if !loaded {far.push(i);}
+    }
+    if !points.is_empty(){state.ghost_boat_search=Some(GhostBoatSearch{points,visible,far,cursor:0,job:None,eye,started:state.tick});}
 }
 // A local world's owner is the integrated server, not the client's temporary SaveDir.
 fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
@@ -4055,6 +4094,20 @@ fn draw_waver(game:&Game<'_>,f:living_horizon::waver::Frame,camera:glam::DVec3,a
     let part=bird_box("waver_arm",[-4.,-11.52,-2.],[0.,0.,2.]);poses.reset(&part);let joint=glam::Vec3::new(-0.25,1.425,0.);let angle=living_horizon::waver::arm_angle(f.age as f32+alpha as f32).to_radians();let transform=base*glam::Mat4::from_translation(joint)*glam::Mat4::from_rotation_z(angle);
     horizon_client::mobs::render::draw(&part,transform,&poses,uv,0xff16161a,240,0,out);game.lit_posed_entity(start..out.len(),posed);
 }
+fn draw_ghost_boat(game:&Game<'_>,f:living_horizon::ghost_boat::Frame,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
+    use horizon_client::mobs::anim::Poses;let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];let shown=living_horizon::ghost_boat::opacity(f.leaving,alpha as f32);if shown<=0.{return;}
+    let p=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};let yaw=f.previous_yaw+(f.yaw-f.previous_yaw)*alpha as f32;let rock=((f.age as f32+alpha as f32)*0.07).sin()*4.;
+    let base=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32))*glam::Mat4::from_rotation_y((-yaw).to_radians())*glam::Mat4::from_rotation_z(rock.to_radians());
+    let start=out.len();let posed=game.posed_vertices();game.mark_translucent_entity(start,"livinghorizon:ghost_boat");let mut poses=Poses::pooled();
+    let mut draw=|transform:glam::Mat4,lo:[f32;3],hi:[f32;3],color:u32|{let part=bird_box("ghost_boat",lo.map(|x|x*16.),hi.map(|x|x*16.));poses.reset(&part);horizon_client::mobs::render::draw(&part,transform,&poses,uv,color,240,0,out);};
+    let hull=((50.*shown).round() as u32)<<24|0x00be9e8c;
+    for (lo,hi) in [([-0.62,-0.05,-0.88],[0.62,0.03,0.88]),([-0.62,0.,-0.88],[-0.54,0.42,0.88]),([0.54,0.,-0.88],[0.62,0.42,0.88]),([-0.54,0.,-0.88],[0.54,0.42,-0.8]),([-0.54,0.,0.8],[0.54,0.42,0.88]),([-0.54,0.22,-0.12],[0.54,0.3,0.12])] {draw(base,lo,hi,hull);}
+    let ghost=((65.*shown).round() as u32)<<24|0x00f5cdb9;let seat=base*glam::Mat4::from_translation(glam::Vec3::new(0.,-0.45,0.));
+    for (lo,hi) in [([-0.25,0.75,-0.125],[0.25,1.5,0.125]),([-0.5,0.78,-0.125],[-0.25,1.5,0.125]),([0.25,0.78,-0.125],[0.5,1.5,0.125])] {draw(seat,lo,hi,ghost);}
+    let look=((f.age as f32+alpha as f32)*0.01).sin()*35.;let head=seat*glam::Mat4::from_translation(glam::Vec3::new(0.,1.5,0.))*glam::Mat4::from_rotation_y((-look).to_radians());draw(head,[-0.25,0.,-0.25],[0.25,0.5,0.25],ghost);
+    for side in [-1f32,1.] {let leg=seat*glam::Mat4::from_translation(glam::Vec3::new(side*0.125,0.75,0.))*glam::Mat4::from_rotation_x((-90f32).to_radians());draw(leg,[-0.125,-0.75,-0.125],[0.125,0.,0.125],ghost);}
+    game.lit_posed_entity(start..out.len(),posed);
+}
 fn draw_ghost(game:&Game<'_>,f:living_horizon::ghost::Frame,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
     use horizon_client::mobs::anim::Poses;let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];let p=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};let yaw=f.previous_yaw+(f.yaw-f.previous_yaw)*alpha as f32;let base=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32))*glam::Mat4::from_rotation_y((-yaw).to_radians());let start=out.len();let posed=game.posed_vertices();game.mark_translucent_entity(start,"livinghorizon:ghost");let mut poses=Poses::pooled();
     let swing=if f.walking {(f.age as f32*0.18).sin()*0.5}else{0.};
@@ -4304,6 +4357,7 @@ pub(super) fn draw(
         if let Some(scene)=state.ufo.as_ref() {draw_saucer(game,scene.animation.frame(),camera,alpha,out);}
         if let Some(pass)=state.pass.as_ref() {draw_saucer(game,pass.frame(),camera,alpha,out);}
         if let Some(ghost)=state.ghost.as_ref() {draw_ghost(game,ghost.frame(),camera,alpha,out);}
+        if let Some(boat)=state.ghost_boat.as_ref() {draw_ghost_boat(game,boat.frame(),camera,alpha,out);}
         if let Some(waver)=state.waver.as_ref() {draw_waver(game,waver.frame(),camera,alpha,out);}
         if let Some(bigfoot)=state.bigfoot.as_ref() {draw_bigfoot(game,bigfoot.frame(),camera,alpha,out);}
         if let Some(scene)=state.herobrine.as_ref() {draw_herobrine_eyes(game,scene.animation.frame(),camera,alpha,out);}
