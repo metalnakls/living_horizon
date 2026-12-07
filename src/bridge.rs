@@ -1414,6 +1414,7 @@ fn draw_birds(
     game: &Game<'_>,
     state: &State,
     camera: glam::DVec3,
+    alpha: f64,
     out: &mut Vec<horizon_client::mesher::Vertex>,
 ) {
     use horizon_client::mobs::anim::Poses;
@@ -1427,7 +1428,9 @@ fn draw_birds(
     let mut poses = Poses::pooled();
     BIRD_MODELS.with(|models| {
         for bird in state.sky.birds() {
-            let p = glam::DVec3::from_array(bird.position) - camera;
+            let p = glam::DVec3::from_array(bird.previous)
+                .lerp(glam::DVec3::from_array(bird.position), alpha)
+                - camera;
             if p.length_squared() > 800.0 * 800.0 {
                 continue;
             }
@@ -1603,7 +1606,7 @@ pub(super) fn draw(
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        draw_birds(game, state, camera, out);
+        draw_birds(game, state, camera, alpha, out);
         draw_boats(game, state, camera, alpha, active, out);
         draw_player_carts(game, state, camera, alpha, active, out);
         let live_names: HashSet<_> = game

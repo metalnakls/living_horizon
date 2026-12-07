@@ -9,6 +9,7 @@ pub enum Species {
 #[derive(Clone, Copy, Debug)]
 pub struct Bird {
     pub position: [f64; 3],
+    pub previous: [f64; 3],
     pub yaw: f32,
     pub span: f32,
     pub wing: f32,
@@ -23,6 +24,7 @@ struct Flyer {
 }
 struct LeavingBird {
     position: [f64; 3],
+    previous: [f64; 3],
     velocity: [f64; 3],
     yaw: f32,
 }
@@ -96,6 +98,7 @@ impl Sky {
             if let Some(departure) = &mut f.departure {
                 departure.age += 1;
                 for bird in &mut departure.birds {
+                    bird.previous = bird.position;
                     bird.velocity[0] *= 1.02;
                     bird.velocity[2] *= 1.02;
                     for i in 0..3 {
@@ -131,6 +134,7 @@ impl Sky {
                         let yaw = (-velocity[0]).atan2(velocity[2]).to_degrees() as f32;
                         LeavingBird {
                             position,
+                            previous: position,
                             velocity,
                             yaw,
                         }
@@ -255,9 +259,10 @@ impl Sky {
                         .sin() as f32
                         * 38.0
                 };
-                let (position, yaw, scale) = match &f.departure {
+                let (position, previous, yaw, scale) = match &f.departure {
                     Some(d) => (
                         d.birds[i].position,
+                        d.birds[i].previous,
                         d.birds[i].yaw,
                         if d.age < 40 {
                             1.0
@@ -265,10 +270,16 @@ impl Sky {
                             (1.0 - (d.age - 40) as f32 / 80.0).max(0.0)
                         },
                     ),
-                    None => (flight_position(f, b), f.yaw, 1.0),
+                    None => (
+                        flight_position(f, b),
+                        previous_flight_position(f, b),
+                        f.yaw,
+                        1.0,
+                    ),
                 };
                 Bird {
                     position: keep_clear(position, self.viewer, self.eye_height),
+                    previous: keep_clear(previous, self.viewer, self.eye_height),
                     yaw,
                     span: b.span * scale,
                     wing,
@@ -287,6 +298,16 @@ fn flight_position(f: &Flock, b: &Flyer) -> [f64; 3] {
     ]
 }
 
+fn previous_flight_position(f: &Flock, b: &Flyer) -> [f64; 3] {
+    if f.age == 0 {
+        return flight_position(f, b);
+    }
+    let mut p = flight_position(f, b);
+    p[0] -= f.velocity[0];
+    p[2] -= f.velocity[1];
+    p[1] = f.center[1] + b.rise + 0.4 * (f64::from(f.age - 1) * 0.07 + b.phase).sin();
+    p
+}
 /// Keep a flying figure at least four blocks from the player's body.
 fn keep_clear(position: [f64; 3], viewer: [f64; 3], eye_height: f64) -> [f64; 3] {
     let body_y = position[1].clamp(viewer[1], viewer[1] + eye_height);
@@ -354,6 +375,19 @@ mod tests {
             keep_clear([0., 68., 0.], [0., 64., 0.], 1.62),
             [0., 69.62, 0.]
         );
+    }
+    #[test]
+    fn flight_exposes_previous_tick_for_render_interpolation() {
+        let mut sky = Sky::new(5);
+        for _ in 0..1500 {
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 200.);
+        }
+        let before = sky.birds().next().unwrap();
+        sky.tick([0., 80., 0.], 1.62, 63., true, false, 200.);
+        let after = sky.birds().next().unwrap();
+        for i in 0..3 {
+            assert!((before.position[i] - after.previous[i]).abs() < 1e-9);
+        }
     }
     #[test]
     fn rain_scatters_then_shrinks_birds_without_abrupt_removal() {
