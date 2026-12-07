@@ -24,6 +24,7 @@ thread_local! {
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
+    static OFFLINE_LIMIT: Cell<usize> = const { Cell::new(256) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
     static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
     static FIGURES: Cell<distances::Visibility> = Cell::new(distances::Visibility::default());
@@ -38,6 +39,10 @@ pub fn take_reports() -> Vec<Report> {
 pub fn clear_reports() {
     REPORTS.with(|reports| reports.borrow_mut().clear());
     ANNOUNCED.set(false);
+}
+
+pub fn offline_limit() -> usize {
+    OFFLINE_LIMIT.get()
 }
 
 pub fn offline_players_enabled() -> bool {
@@ -58,6 +63,9 @@ pub fn bird_options() -> birds::Options {
     BIRD_OPTIONS.get()
 }
 fn sync_settings(host: &dyn mod_api::ClientHost) {
+    if let Some(value) = host.setting_f64("offline_limit") {
+        OFFLINE_LIMIT.set(distances::offline_limit(value));
+    }
     if let Some(value) = host.setting_bool("offline_players") {
         OFFLINE_PLAYERS.set(value);
     }
@@ -156,6 +164,17 @@ impl mod_api::Hooks for LivingHorizon {
                 key, label, 0., 4000., 1., default,
             ));
         }
+        let _ = registrar.register_setting(
+            mod_api::SettingSpec::range(
+                "offline_limit",
+                "living_horizon.setting.offline_limit",
+                0.,
+                1001.,
+                1.,
+                256.,
+            )
+            .tooltip("living_horizon.setting.offline_limit.tooltip"),
+        );
         for (key, label) in [
             ("offline_players", "living_horizon.setting.offline_players"),
             ("distant_mobs", "living_horizon.setting.distant_mobs"),

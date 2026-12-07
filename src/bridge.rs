@@ -1192,7 +1192,7 @@ fn selected_players<'a>(
         .filter_map(|(name, player)| rank(name, player))
         .collect();
     living_horizon::distances::nearest(&mut online, 256);
-    living_horizon::distances::nearest(&mut offline, 256);
+    living_horizon::distances::nearest(&mut offline, living_horizon::offline_limit());
     online
         .into_iter()
         .chain(offline)
@@ -1265,7 +1265,6 @@ fn draw_boats(
             .then_some((d, p.clone()))
         })
         .collect();
-    pictures.extend(player_boats);
     // The vanilla boat renderer stops at its entity-distance cutoff, even while tracked.
     let range = (1.375 + 0.5625 + 1.375) / 3.0 * 64.0 * game.view_scale();
     for boat in &game.boats {
@@ -1311,7 +1310,7 @@ fn draw_boats(
     }
     pictures.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut poses = Poses::pooled();
-    for (_, boat) in pictures.into_iter().take(256) {
+    for (_, boat) in pictures.into_iter().take(256).chain(player_boats) {
         let models = if boat.kind.chest {
             &game.boat_models.chest_models
         } else {
@@ -1701,11 +1700,6 @@ pub(super) fn draw(
                 .then_some((distance, &picture.mob, picture.light))
             })
             .collect();
-        visible.extend(
-            mount_mobs
-                .iter()
-                .map(|(distance, mob, light)| (*distance, mob, *light)),
-        );
         // A server can keep tracking a mob after the vanilla renderer's own
         // entity-distance cutoff. Draw that live mob once beyond the cutoff.
         for mob in &game.mobs {
@@ -1747,6 +1741,7 @@ pub(super) fn draw(
             .into_iter()
             .take(512)
             .map(|(_, mob, light)| (mob, light))
+            .chain(mount_mobs.iter().map(|(_, mob, light)| (mob, *light)))
             .chain(players)
         {
             let start = out.len();

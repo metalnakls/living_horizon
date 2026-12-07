@@ -34,6 +34,18 @@ pub fn within(distance_squared: f64, limit: f64) -> bool {
         && distance_squared >= 0.0
         && (limit == 0.0 || distance_squared <= limit * limit)
 }
+/// The last slider step means all available offline figures.
+pub fn offline_limit(value: f64) -> usize {
+    if !value.is_finite() {
+        return 256;
+    }
+    if value >= 1001.0 {
+        usize::MAX
+    } else {
+        value.clamp(0.0, 1000.0).round() as usize
+    }
+}
+
 /// Keep the nearest figures, using the name to break equal-distance ties.
 pub fn nearest<T>(figures: &mut Vec<(f64, &str, T)>, limit: usize) {
     figures.retain(|(distance, _, _)| distance.is_finite() && *distance >= 0.0);
@@ -43,6 +55,14 @@ pub fn nearest<T>(figures: &mut Vec<(f64, &str, T)>, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_limit_has_original_default_and_unlimited_step() {
+        assert_eq!(offline_limit(0.), 0);
+        assert_eq!(offline_limit(256.), 256);
+        assert_eq!(offline_limit(1000.), 1000);
+        assert_eq!(offline_limit(1001.), usize::MAX);
+        assert_eq!(offline_limit(f64::NAN), 256);
+    }
     #[test]
     fn selects_nearest_and_breaks_ties_by_name() {
         let mut items = vec![

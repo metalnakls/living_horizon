@@ -4,6 +4,7 @@ pub fn default_for(key: &str) -> Option<&'static str> {
     match key {
         "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
         | "offline_players" => Some("true"),
+        "offline_limit" => Some("256"),
         "bird_density" => Some("100"),
         "bird_distance" => Some("800"),
         "bird_height" => Some("30"),
@@ -19,12 +20,13 @@ fn valid(key: &str, value: &str) -> bool {
         | "offline_players" => {
             matches!(value, "true" | "false")
         }
-        "bird_density" | "bird_distance" | "bird_height" | "bird_size" | "mob_distance"
-        | "entity_distance" | "player_distance" => {
+        "offline_limit" | "bird_density" | "bird_distance" | "bird_height" | "bird_size"
+        | "mob_distance" | "entity_distance" | "player_distance" => {
             let Ok(n) = value.parse::<f64>() else {
                 return false;
             };
             let (min, max) = match key {
+                "offline_limit" => (0., 1001.),
                 "bird_density" => (0., 500.),
                 "bird_distance" => (100., 3000.),
                 "bird_height" => (0., 200.),
@@ -90,6 +92,9 @@ mod tests {
     use super::*;
     #[test]
     fn ranges_have_original_defaults_and_reject_invalid_values() {
+        assert_eq!(default_for("offline_limit"), Some("256"));
+        assert!(valid("offline_limit", "0") && valid("offline_limit", "1001"));
+        assert!(!valid("offline_limit", "1002") && !valid("offline_limit", "1.5"));
         assert_eq!(default_for("offline_players"), Some("true"));
         assert!(valid("offline_players", "true") && valid("offline_players", "false"));
         assert!(!valid("offline_players", "invalid"));
