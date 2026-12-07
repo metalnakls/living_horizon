@@ -146,6 +146,7 @@ struct State {
     had_revision: bool,
     save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     tick: u64,
+    calendar: Option<living_horizon::calendar::Store>,
     sky: living_horizon::birds::Sky,
     pigeons: living_horizon::pigeons::Pigeons,
     gulls: living_horizon::gulls::Gulls,
@@ -216,6 +217,12 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 persist(&mut old, true);
             }
             let journal = journal_path(game, &world.1);
+            let calendar = journal_path(game, "livinghorizon:calendar").map(|p|p.with_file_name("calendar.lhjournal")).and_then(|path| {
+                let mut random=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64) ^ seed as u64;
+                match living_horizon::calendar::Store::open(path,|n| {random=random.wrapping_add(0x9e3779b97f4a7c15);let mut z=random;z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9);z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb);((z^(z>>31)) % u64::from(n)) as u32}) {
+                    Ok(store)=>Some(store),Err(error)=>{eprintln!("Living Horizon: calendar history unavailable: {error}");None}
+                }
+            });
             let mut fresh = State {
                 journal,
                 journal_blocked: false,
@@ -223,6 +230,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 save_job: None,
                 world,
                 tick: 0,
+                calendar,
                 sky: living_horizon::birds::Sky::new(seed as u64),
                 pigeons: living_horizon::pigeons::Pigeons::new(seed as u64 ^ 0x706967656f6e),
                 gulls: living_horizon::gulls::Gulls::new(seed as u64 ^ 0x67756c6c),
@@ -262,6 +270,11 @@ pub(super) fn observe(game: &mut Game<'_>) {
             rebuild_offline(game, state);
         }
         state.tick += 1;
+        if let Some(calendar)=state.calendar.as_mut() {
+            if let Err(error)=calendar.tick(state.world.1=="minecraft:overworld",!game.dark_outside()) {
+                eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;
+            }
+        }
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
             state.pigeons.clear();
