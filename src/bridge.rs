@@ -3,7 +3,7 @@ use crate::game::Game;
 use horizon_client::mobs::Mob;
 use living_horizon::memory::Memories;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 struct Picture {
@@ -14,7 +14,12 @@ struct Picture {
 struct State {
     world: (std::path::PathBuf, String),
     tick: u64,
+    last_player_news: Option<u64>,
     memories: Memories<[i32; 4], Picture>,
+    shared: HashMap<[i32; 4], Picture>,
+    online_players: HashMap<String, Picture>,
+    offline_players: HashMap<String, Picture>,
+    offline_pages: living_horizon::pages::Pages<living_horizon::protocol::Player>,
 }
 
 thread_local! {
@@ -23,6 +28,7 @@ thread_local! {
 
 pub(super) fn clear() {
     STATE.with(|state| *state.borrow_mut() = None);
+    living_horizon::clear_reports();
 }
 
 pub(super) fn observe(game: &Game<'_>) {
@@ -41,10 +47,16 @@ pub(super) fn observe(game: &Game<'_>) {
             *state = Some(State {
                 world,
                 tick: 0,
+                last_player_news: None,
                 memories: Memories::new(2048),
+                shared: HashMap::new(),
+                online_players: HashMap::new(),
+                offline_players: HashMap::new(),
+                offline_pages: Default::default(),
             });
         }
         let state = state.as_mut().unwrap();
+        update_shared(game, state);
         state.tick += 1;
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
@@ -95,6 +107,176 @@ pub(super) fn observe(game: &Game<'_>) {
     });
 }
 
+const SHARED_MOBS: &[&str] = &[
+    "horse",
+    "donkey",
+    "mule",
+    "llama",
+    "camel",
+    "cow",
+    "mooshroom",
+    "pig",
+    "sheep",
+    "chicken",
+    "rabbit",
+    "goat",
+    "cat",
+    "wolf",
+    "fox",
+    "parrot",
+    "panda",
+    "polar_bear",
+    "turtle",
+    "axolotl",
+    "frog",
+    "armadillo",
+    "sniffer",
+    "bee",
+    "ocelot",
+    "happy_ghast",
+    "strider",
+    "villager",
+    "iron_golem",
+    "snow_golem",
+    "allay",
+];
+
+fn uuid_words(id: u128) -> [i32; 4] {
+    let b = id.to_be_bytes();
+    std::array::from_fn(|i| i32::from_be_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
+}
+
+fn update_shared(game: &Game<'_>, state: &mut State) {
+    for report in living_horizon::take_reports() {
+        let report = match report {
+            living_horizon::Report::Mobs(report) => report,
+            living_horizon::Report::Players(report) => {
+                update_players(game, state, report);
+                continue;
+            }
+        };
+        if report.dimension != state.world.1 {
+            continue;
+        }
+        // A report only asserts absence inside its advertised coverage circle.
+        let ids: HashSet<_> = report.mobs.iter().map(|mob| uuid_words(mob.id)).collect();
+        let [x, z] = report.center;
+        let radius2 = report.radius.max(0.0).powi(2);
+        state.shared.retain(|id, picture| {
+            let p = picture.mob.position;
+            ids.contains(id)
+                || report.radius < 0.0
+                || (p.x - x).powi(2) + (p.z - z).powi(2) > radius2
+        });
+        for entry in report.mobs.into_iter().take(2048) {
+            if entry.dimension != state.world.1 {
+                continue;
+            }
+            let Some(name) = usize::try_from(entry.kind)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| SHARED_MOBS.get(n))
+            else {
+                continue;
+            };
+            let Some(kind) = game
+                .res
+                .mob_types()
+                .get(&format!("minecraft:{name}"))
+                .cloned()
+            else {
+                continue;
+            };
+            let [x, y, z] = entry.position;
+            let mut mob = Mob::new_remote(0, kind, horizon_core::geometry::Vec3::new(x, y, z), 0.0);
+            if entry.baby {
+                mob.extra.age = -24000;
+            }
+            match *name {
+                "sheep" => mob.extra.color = entry.variant as u8,
+                "horse" => {
+                    mob.extra.variant = entry.variant as u8;
+                    mob.extra.variant2 = (entry.variant >> 8) as u8;
+                }
+                "llama" | "axolotl" | "parrot" | "rabbit" => {
+                    mob.extra.variant = entry.variant as u8
+                }
+                _ => {}
+            }
+            state
+                .shared
+                .insert(uuid_words(entry.id), Picture { mob, light: 240 });
+        }
+        if state.shared.len() > 2048 {
+            if let Some(player) = &game.player {
+                let mut entries: Vec<_> = state.shared.drain().collect();
+                entries.sort_by(|(_, a), (_, b)| {
+                    let dist = |p: &Picture| {
+                        (p.mob.position.x - player.position.x).powi(2)
+                            + (p.mob.position.z - player.position.z).powi(2)
+                    };
+                    dist(a).total_cmp(&dist(b))
+                });
+                state.shared.extend(entries.into_iter().take(2048));
+            }
+        }
+    }
+}
+
+fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::protocol::Players) {
+    let offline = report.offline;
+    if !offline {
+        state.last_player_news = Some(state.tick);
+    }
+    let players = if offline {
+        let Some((index, count)) = report.part else {
+            return;
+        };
+        let Some(players) = state.offline_pages.push(index, count, report.players) else {
+            return;
+        };
+        players
+    } else {
+        report.players
+    };
+    let Some(kind) = game.res.player_type().clone() else {
+        return;
+    };
+    let own_name = game
+        .remote
+        .as_ref()
+        .map(|remote| remote.profile_name.as_str());
+    let mut pictures = HashMap::new();
+    for player in players.into_iter().take(2048) {
+        if player.dimension != state.world.1 || own_name == Some(player.name.as_str()) {
+            continue;
+        }
+        let [x, y, z] = player.position;
+        let mut mob = Mob::new_remote(
+            0,
+            kind.clone(),
+            horizon_core::geometry::Vec3::new(x, y, z),
+            player.yaw,
+        );
+        mob.yaw = player.yaw;
+        mob.previous_yaw = player.yaw;
+        mob.body_yaw = player.yaw;
+        mob.previous_body_yaw = player.yaw;
+        // A skin already seen in the live world remains usable from its atlas.
+        mob.skin = game
+            .mobs
+            .iter()
+            .find(|m| game.remote_player_name(m.id) == Some(player.name.as_str()))
+            .and_then(|m| m.skin.clone());
+        pictures.insert(player.name, Picture { mob, light: 240 });
+    }
+    if offline {
+        state.offline_players = pictures;
+    } else {
+        state.online_players = pictures;
+    }
+}
+
 pub(super) fn draw(
     game: &Game<'_>,
     camera: glam::DVec3,
@@ -111,9 +293,20 @@ pub(super) fn draw(
         let Some(state) = state.as_ref() else { return };
         let atlas = &game.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
-        let mut visible: Vec<_> = state
-            .memories
-            .distant(&live)
+        let active = state
+            .last_player_news
+            .is_some_and(|last| state.tick.saturating_sub(last) < 60);
+        let mut hidden = live.clone();
+        if active {
+            hidden.extend(state.shared.keys().copied());
+        }
+        let shared = state
+            .shared
+            .iter()
+            .filter(|(id, _)| active && !live.contains(*id))
+            .map(|(_, p)| p);
+        let mut visible: Vec<_> = shared
+            .chain(state.memories.distant(&hidden))
             .filter_map(|picture| {
                 let p = picture.mob.position;
                 let distance = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
@@ -138,7 +331,29 @@ pub(super) fn draw(
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, mob, light) in visible.into_iter().take(512) {
+        let live_names: HashSet<_> = game
+            .mobs
+            .iter()
+            .filter_map(|m| game.remote_player_name(m.id))
+            .collect();
+        let players = state
+            .online_players
+            .iter()
+            .chain(
+                state
+                    .offline_players
+                    .iter()
+                    .filter(|(name, _)| !state.online_players.contains_key(*name)),
+            )
+            .filter(|(name, _)| active && !live_names.contains(name.as_str()))
+            .map(|(_, picture)| (&picture.mob, picture.light))
+            .take(256);
+        for (mob, light) in visible
+            .into_iter()
+            .take(512)
+            .map(|(_, mob, light)| (mob, light))
+            .chain(players)
+        {
             let start = out.len();
             game.mark_entity(start, &mob.kind.id);
             let posed = game.posed_vertices();
