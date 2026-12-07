@@ -48,6 +48,7 @@ struct FarPlayer {
     motion: living_horizon::player_motion::Motion,
     textures: Option<horizon_client::skins::Textures>,
     mount: Option<PlayerMount>,
+    mount_life: Option<living_horizon::mounted::GroundMount>,
     resting: Option<living_horizon::resting::Resting>,
     reported_riding: bool,
     guard: Option<Guard>,
@@ -1648,6 +1649,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 motion,
                 textures: None,
                 mount: None,
+                mount_life: None,
                 resting: None,
                 reported_riding: false,
                 guard: None,
@@ -1675,6 +1677,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             picture.mob.extra.ints[1] = 0;
             true
         };
+        if changed || !player.riding || !offline { picture.mount_life = None; }
         if changed || player.riding { release_fishing(&mut picture); picture.flight=None; picture.fuses=Default::default(); }
         if !player.riding {
             picture.mount = None;
@@ -1710,11 +1713,13 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             } else {
                 None
             };
+            let preserve_yaw = if offline && !changed { picture.mount.as_ref().filter(|old| match (&old.kind,&kind) { (MountKind::Mob(a),Some(MountKind::Mob(b))) => a.kind.id == b.kind.id, _ => false }).map(|m| m.yaw) } else { None };
+            if offline && preserve_yaw.is_none() { picture.mount_life = None; }
             picture.mount = kind.map(|kind| PlayerMount {
                 kind,
                 vehicle: player.vehicle.map(uuid_words),
                 seat: mount.seat,
-                yaw: mount.yaw,
+                yaw: preserve_yaw.unwrap_or(mount.yaw),
                 rider_yaw: mount.rider_yaw,
             });
         } else if let Some(mount) = &mut picture.mount {
@@ -2467,6 +2472,31 @@ fn tick_resting(
             }
         }
         release_strike(&mut player.mob, &mut player.strike);
+        if let Some(mount) = &mut player.mount {
+            if let MountKind::Mob(template) = &mount.kind {
+                let water = matches!(template.kind.category.as_str(), "water_creature" | "water_ambient" | "underground_water_creature" | "axolotls");
+                if !water && !template.no_gravity && template.kind.id != "minecraft:happy_ghast" {
+                    let life = player.mount_life.get_or_insert_with(|| {
+                        let home = living_horizon::boats::mount_position(anchor,mount.seat,mount.yaw);
+                        living_horizon::mounted::GroundMount::new(home,mount.yaw)
+                    });
+                    if life.needs_plan(tick) && *budget > 0 {
+                        *budget -= 1;
+                        let home=life.home(); let mut at_home=template.clone();
+                        at_home.position=horizon_core::geometry::Vec3::new(home[0],home[1],home[2]);
+                        let id=uuid_words(horizon_protocol::crypto::offline_uuid(name));
+                        life.set_plan(ground_plan(game,&at_home,id,true),tick);
+                    }
+                    if let Some(step)=life.step(current,mount.seat,tick,f64::from(living_horizon::offline_roam()),
+                        |p| resting_collision(game,template,p,true), |p| resting_collision(game,&player.mob,p,false)) {
+                        mount.yaw=step.yaw;
+                        player.motion.local_step(step.rider,step.yaw+mount.rider_yaw);
+                    } else { player.motion.local_step(current,player.motion.head_yaw); }
+                    return;
+                }
+            }
+        }
+        player.mount_life=None;
     }
     if !enabled || !loaded || player.reported_riding {
         resting.forget_plan();
