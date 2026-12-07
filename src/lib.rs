@@ -3,6 +3,7 @@ pub mod memory;
 pub mod motion;
 pub mod pages;
 pub mod paths;
+pub mod player_motion;
 pub mod protocol;
 pub mod snapshot;
 

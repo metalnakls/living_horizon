@@ -15,6 +15,13 @@ struct Picture {
     anchor_pitch: f32,
 }
 
+#[derive(Clone)]
+struct FarPlayer {
+    mob: Mob,
+    light: u32,
+    motion: living_horizon::player_motion::Motion,
+}
+
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -26,8 +33,8 @@ struct State {
     path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
     shared: HashMap<[i32; 4], Picture>,
-    online_players: HashMap<String, Picture>,
-    offline_players: HashMap<String, Picture>,
+    online_players: HashMap<String, FarPlayer>,
+    offline_players: HashMap<String, FarPlayer>,
     offline_pages: living_horizon::pages::Pages<living_horizon::protocol::Player>,
 }
 
@@ -105,6 +112,13 @@ pub(super) fn observe(game: &Game<'_>) {
             if !live.contains(id) {
                 idle(picture, *id, state.tick, player.position, game.view_scale());
             }
+        }
+        for player in state
+            .online_players
+            .values_mut()
+            .chain(state.offline_players.values_mut())
+        {
+            animate_player(player);
         }
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
@@ -682,45 +696,88 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
         .remote
         .as_ref()
         .map(|remote| remote.profile_name.as_str());
+    let mut previous = if offline {
+        std::mem::take(&mut state.offline_players)
+    } else {
+        std::mem::take(&mut state.online_players)
+    };
+    let other = if offline {
+        &state.online_players
+    } else {
+        &state.offline_players
+    };
     let mut pictures = HashMap::new();
     for player in players.into_iter().take(2048) {
         if player.dimension != state.world.1 || own_name == Some(player.name.as_str()) {
             continue;
         }
-        let [x, y, z] = player.position;
-        let mut mob = Mob::new_remote(
-            0,
-            kind.clone(),
-            horizon_core::geometry::Vec3::new(x, y, z),
-            player.yaw,
-        );
-        mob.yaw = player.yaw;
-        mob.previous_yaw = player.yaw;
-        mob.body_yaw = player.yaw;
-        mob.previous_body_yaw = player.yaw;
-        // A skin already seen in the live world remains usable from its atlas.
-        mob.skin = game
+        let prior = previous
+            .remove(&player.name)
+            .or_else(|| other.get(&player.name).cloned());
+        let mut picture = prior.unwrap_or_else(|| {
+            let [x, y, z] = player.position;
+            let mob = Mob::new_remote(
+                0,
+                kind.clone(),
+                horizon_core::geometry::Vec3::new(x, y, z),
+                player.yaw,
+            );
+            let motion = living_horizon::player_motion::Motion::new(
+                player.position,
+                player.yaw,
+                player.pitch,
+                player.gliding,
+            );
+            FarPlayer {
+                mob,
+                light: 240,
+                motion,
+            }
+        });
+        picture
+            .motion
+            .report(player.position, player.yaw, player.pitch, player.gliding);
+        // Retain a skin already observed after its live player leaves tracking range.
+        if let Some(skin) = game
             .mobs
             .iter()
             .find(|m| game.remote_player_name(m.id) == Some(player.name.as_str()))
-            .and_then(|m| m.skin.clone());
-        pictures.insert(
-            player.name,
-            Picture {
-                anchor_yaw: mob.body_yaw,
-                anchor_head: mob.head_yaw,
-                anchor_pitch: mob.head_pitch,
-                mob,
-                light: 240,
-                plan: None,
-            },
-        );
+            .and_then(|m| m.skin.clone())
+        {
+            picture.mob.skin = Some(skin);
+        }
+        pictures.insert(player.name, picture);
     }
     if offline {
         state.offline_players = pictures;
     } else {
         state.online_players = pictures;
     }
+}
+
+fn animate_player(player: &mut FarPlayer) {
+    let walk = player.motion.tick();
+    let mob = &mut player.mob;
+    let [x, y, z] = player.motion.position;
+    let [px, py, pz] = player.motion.previous;
+    mob.previous = horizon_core::geometry::Vec3::new(px, py, pz);
+    mob.position = horizon_core::geometry::Vec3::new(x, y, z);
+    mob.extra.previous_velocity = mob.velocity;
+    mob.velocity = horizon_core::geometry::Vec3::new(x - px, y - py, z - pz);
+    mob.previous_body_yaw = mob.body_yaw;
+    mob.body_yaw = player.motion.body_yaw;
+    mob.previous_yaw = mob.yaw;
+    mob.yaw = player.motion.head_yaw;
+    mob.previous_head_yaw = mob.head_yaw;
+    mob.head_yaw = player.motion.head_yaw;
+    mob.previous_head_pitch = mob.head_pitch;
+    mob.head_pitch = player.motion.pitch;
+    mob.previous_limb_speed = mob.limb_speed;
+    mob.limb_speed += (walk - mob.limb_speed) * 0.4;
+    mob.limb_position += mob.limb_speed;
+    mob.extra.fall_flying = player.motion.gliding;
+    mob.tick_avatar_pose(false);
+    mob.age = mob.age.wrapping_add(1);
 }
 
 pub(super) fn draw(
