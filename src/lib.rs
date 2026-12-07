@@ -13,6 +13,7 @@ pub mod sect;
 pub mod statue;
 pub mod watcher;
 pub mod glider;
+pub mod lanterns;
 pub mod scene_range;
 pub mod perchers;
 pub mod gulls;
