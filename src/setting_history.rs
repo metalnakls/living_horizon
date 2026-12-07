@@ -7,13 +7,16 @@ pub fn default_for(key: &str) -> Option<&'static str> {
         "bird_distance" => Some("800"),
         "bird_height" => Some("30"),
         "bird_size" => Some("1"),
+        "mob_distance" => Some("512"),
+        "entity_distance" | "player_distance" => Some("4000"),
         _ => None,
     }
 }
 fn valid(key: &str, value: &str) -> bool {
     match key {
         "sky_birds" => matches!(value, "true" | "false"),
-        "bird_density" | "bird_distance" | "bird_height" | "bird_size" => {
+        "bird_density" | "bird_distance" | "bird_height" | "bird_size" | "mob_distance"
+        | "entity_distance" | "player_distance" => {
             let Ok(n) = value.parse::<f64>() else {
                 return false;
             };
@@ -21,7 +24,8 @@ fn valid(key: &str, value: &str) -> bool {
                 "bird_density" => (0., 500.),
                 "bird_distance" => (100., 3000.),
                 "bird_height" => (0., 200.),
-                _ => (1., 6.),
+                "bird_size" => (1., 6.),
+                _ => (0., 4000.),
             };
             n.is_finite() && n.fract() == 0.0 && (min..=max).contains(&n)
         }
@@ -86,6 +90,14 @@ mod tests {
         assert_eq!(default_for("bird_distance"), Some("800"));
         assert_eq!(default_for("bird_height"), Some("30"));
         assert_eq!(default_for("bird_size"), Some("1"));
+        assert_eq!(default_for("mob_distance"), Some("512"));
+        assert_eq!(default_for("entity_distance"), Some("4000"));
+        assert_eq!(default_for("player_distance"), Some("4000"));
+        assert!(
+            valid("mob_distance", "0")
+                && valid("player_distance", "4000")
+                && !valid("entity_distance", "4001")
+        );
         assert!(valid("bird_density", "0") && valid("bird_density", "500"));
         assert!(valid("bird_distance", "3000") && !valid("bird_distance", "99"));
         assert!(!valid("bird_size", "NaN") && !valid("bird_size", "2.5") && !valid("../x", "1"));

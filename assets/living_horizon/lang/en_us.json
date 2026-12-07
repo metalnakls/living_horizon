@@ -4,5 +4,8 @@
   "living_horizon.setting.bird_density": "Bird Density (%)",
   "living_horizon.setting.bird_distance": "Bird Distance (blocks)",
   "living_horizon.setting.bird_height": "Minimum Bird Height (blocks)",
-  "living_horizon.setting.bird_size": "Bird Size"
+  "living_horizon.setting.bird_size": "Bird Size",
+  "living_horizon.setting.mob_distance": "Mob Distance (blocks)",
+  "living_horizon.setting.entity_distance": "Entity Distance (blocks)",
+  "living_horizon.setting.player_distance": "Player Distance (blocks)"
 }

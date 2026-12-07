@@ -1,5 +1,6 @@
 pub mod birds;
 pub mod boats;
+pub mod distances;
 pub mod journal;
 pub mod memory;
 pub mod motion;
@@ -23,6 +24,7 @@ thread_local! {
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
+    static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
 }
 
 /// The game's tick bridge drains reports on the same client thread on which
@@ -40,6 +42,9 @@ pub fn sky_birds_enabled() -> bool {
     SKY_BIRDS.get()
 }
 
+pub fn distances() -> distances::Limits {
+    DISTANCES.get()
+}
 pub fn bird_options() -> birds::Options {
     BIRD_OPTIONS.get()
 }
@@ -61,6 +66,17 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
         options.size = v;
     }
     BIRD_OPTIONS.set(options);
+    let mut limits = DISTANCES.get();
+    if let Some(v) = host.setting_f64("mob_distance") {
+        limits.mobs = v;
+    }
+    if let Some(v) = host.setting_f64("entity_distance") {
+        limits.entities = v;
+    }
+    if let Some(v) = host.setting_f64("player_distance") {
+        limits.players = v;
+    }
+    DISTANCES.set(limits);
 }
 #[derive(Default)]
 struct LivingHorizon;
@@ -98,6 +114,23 @@ impl mod_api::Hooks for LivingHorizon {
         ] {
             let _ = registrar.register_setting(mod_api::SettingSpec::range(
                 key, label, min, max, 1., default,
+            ));
+        }
+        for (key, label, default) in [
+            ("mob_distance", "living_horizon.setting.mob_distance", 512.),
+            (
+                "entity_distance",
+                "living_horizon.setting.entity_distance",
+                4000.,
+            ),
+            (
+                "player_distance",
+                "living_horizon.setting.player_distance",
+                4000.,
+            ),
+        ] {
+            let _ = registrar.register_setting(mod_api::SettingSpec::range(
+                key, label, 0., 4000., 1., default,
             ));
         }
     }

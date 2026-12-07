@@ -1058,6 +1058,14 @@ fn animate_player(player: &mut FarPlayer) {
     mob.age = mob.age.wrapping_add(1);
 }
 
+fn player_in_range(player: &FarPlayer, camera: glam::DVec3) -> bool {
+    let p = player.mob.position;
+    living_horizon::distances::within(
+        (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared(),
+        living_horizon::distances().players,
+    )
+}
+
 fn draw_boats(
     game: &Game<'_>,
     state: &State,
@@ -1086,7 +1094,9 @@ fn draw_boats(
                 .iter()
                 .filter(|(name, _)| !state.online_players.contains_key(*name)),
         )
-        .filter(|(name, _)| active && !live_names.contains(name.as_str()));
+        .filter(|(name, player)| {
+            active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
+        });
     let mut player_boats = Vec::new();
     let mut claimed = HashSet::new();
     for (_, player) in players {
@@ -1105,7 +1115,7 @@ fn draw_boats(
         let rider = std::array::from_fn(|i| p[i] + (q[i] - p[i]) * alpha);
         let position = living_horizon::boats::mount_position(rider, boat.seat, boat.yaw);
         let distance = (glam::DVec3::from_array(position) - camera).length_squared();
-        if distance <= 4000.0 * 4000.0 {
+        if living_horizon::distances::within(distance, living_horizon::distances().players) {
             player_boats.push((
                 distance,
                 BoatPicture {
@@ -1132,7 +1142,8 @@ fn draw_boats(
         .chain(state.boat_memories.distant(&hidden))
         .filter_map(|p| {
             let d = (glam::DVec3::from_array(p.position) - camera).length_squared();
-            (d <= 4000.0 * 4000.0).then_some((d, p.clone()))
+            living_horizon::distances::within(d, living_horizon::distances().entities)
+                .then_some((d, p.clone()))
         })
         .collect();
     pictures.extend(player_boats);
@@ -1144,7 +1155,9 @@ fn draw_boats(
         }
         let p = boat.position;
         let d = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
-        if d < range * range || d > 4000.0 * 4000.0 {
+        if d < range * range
+            || !living_horizon::distances::within(d, living_horizon::distances().entities)
+        {
             continue;
         }
         let Some(kind) = living_horizon::boats::Kind::from_entity_id(&boat.entity_type()) else {
@@ -1291,7 +1304,9 @@ fn draw_player_carts(
                 .iter()
                 .filter(|(name, _)| !state.online_players.contains_key(*name)),
         )
-        .filter(|(name, _)| !live_names.contains(name.as_str()));
+        .filter(|(name, player)| {
+            !live_names.contains(name.as_str()) && player_in_range(player, camera)
+        });
     let mut claimed = HashSet::new();
     let mut poses = horizon_client::mobs::anim::Poses::pooled();
     for (_, player) in players.take(256) {
@@ -1308,7 +1323,10 @@ fn draw_player_carts(
         let rider = std::array::from_fn(|i| previous[i] + (current[i] - previous[i]) * alpha);
         let position = living_horizon::boats::mount_position(rider, mount.seat, mount.yaw);
         let relative = glam::DVec3::from_array(position) - camera;
-        if relative.length_squared() > 4000.0 * 4000.0 {
+        if !living_horizon::distances::within(
+            relative.length_squared(),
+            living_horizon::distances().players,
+        ) {
             continue;
         }
         let base =
@@ -1527,7 +1545,9 @@ pub(super) fn draw(
                     .iter()
                     .filter(|(name, _)| !state.online_players.contains_key(*name)),
             )
-            .filter(|(name, _)| active && !live_names.contains(name.as_str()));
+            .filter(|(name, player)| {
+                active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
+            });
         let mut mount_mobs = Vec::new();
         let mut claimed = HashSet::new();
         for (_, player) in players {
@@ -1552,7 +1572,7 @@ pub(super) fn draw(
                 mount.yaw,
             );
             let distance = (glam::DVec3::from_array(position) - camera).length_squared();
-            if distance > 4000.0 * 4000.0 {
+            if !living_horizon::distances::within(distance, living_horizon::distances().players) {
                 continue;
             }
             let mut mob = template.clone();
@@ -1584,7 +1604,8 @@ pub(super) fn draw(
             .filter_map(|picture| {
                 let p = picture.mob.position;
                 let distance = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
-                (distance <= 512.0 * 512.0).then_some((distance, &picture.mob, picture.light))
+                living_horizon::distances::within(distance, living_horizon::distances().mobs)
+                    .then_some((distance, &picture.mob, picture.light))
             })
             .collect();
         visible.extend(
@@ -1604,8 +1625,14 @@ pub(super) fn draw(
             let player = &*mob.kind.id == "minecraft:player";
             let edge = (w + h + w) / 3.0 * if player { 10.0 } else { 1.0 };
             let vanilla_range = edge * 64.0 * game.view_scale();
-            let limit = if player { 4000.0 } else { 512.0 };
-            if distance >= vanilla_range * vanilla_range && distance <= limit * limit {
+            let limit = if player {
+                living_horizon::distances().players
+            } else {
+                living_horizon::distances().mobs
+            };
+            if distance >= vanilla_range * vanilla_range
+                && living_horizon::distances::within(distance, limit)
+            {
                 visible.push((distance, mob, game.mob_packed_light(mob, alpha)));
             }
         }
@@ -1629,7 +1656,9 @@ pub(super) fn draw(
                     .iter()
                     .filter(|(name, _)| !state.online_players.contains_key(*name)),
             )
-            .filter(|(name, _)| active && !live_names.contains(name.as_str()))
+            .filter(|(name, player)| {
+                active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
+            })
             .map(|(_, picture)| (&picture.mob, picture.light))
             .take(256);
         for (mob, light) in visible
