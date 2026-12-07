@@ -332,6 +332,15 @@ impl mod_api::Hooks for LivingHorizon {
     }
 }
 
+/// Bounded asynchronous visibility checks supplied by an optional terrain mod.
+pub type SightJob = std::thread::JoinHandle<Vec<Option<bool>>>;
+pub type SightQuery = fn(&std::path::Path,&str,bool,[f64;3],Vec<[f64;3]>,f64,f64)->Option<SightJob>;
+thread_local! { static SIGHT_QUERY: Cell<Option<SightQuery>> = const { Cell::new(None) }; }
+pub fn set_sight_query(query:Option<SightQuery>) {SIGHT_QUERY.set(query);}
+pub fn distant_sight(root:&std::path::Path,dimension:&str,remote:bool,eye:[f64;3],targets:Vec<[f64;3]>,start:f64,margin:f64)->Option<SightJob> {
+    SIGHT_QUERY.get()?(root,dimension,remote,eye,targets,start,margin)
+}
+
 /// An exposed full-resolution surface supplied by a compatible optional terrain mod.
 pub type SurfaceQuery = fn(&std::path::Path, &str, bool, i32, i32) -> Option<(u32,i32)>;
 thread_local! { static SURFACE_QUERY: Cell<Option<SurfaceQuery>> = const { Cell::new(None) }; }

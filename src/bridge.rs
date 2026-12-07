@@ -141,6 +141,8 @@ struct LongSurvey {
 
 struct UfoScene { animation:living_horizon::ufo::Ufo, cow:Mob }
 struct HerobrineScene { animation: living_horizon::herobrine::Herobrine, mob: Mob }
+struct HerobrineSearch { job: living_horizon::SightJob, positions:Vec<[f64;3]>, eye:[f64;3], started:u64 }
+struct GhostSearch { job:living_horizon::SightJob, figures:Vec<living_horizon::ghost::Ghost>, eye:[f64;3], started:u64 }
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -153,8 +155,10 @@ struct State {
     pass: Option<living_horizon::saucer_pass::Pass>,
     pass_idle:u32,
     ghost:Option<living_horizon::ghost::Ghost>,
+    ghost_search:Option<GhostSearch>,
     ghost_daily:living_horizon::daily::Daily,
     herobrine: Option<HerobrineScene>,
+    herobrine_search: Option<HerobrineSearch>,
     herobrine_daily: living_horizon::daily::Daily,
     ufo_idle:u32,
     ufo_random:u64,
@@ -246,8 +250,10 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 pass:None,
                 pass_idle:0,
                 ghost:None,
+                ghost_search:None,
                 ghost_daily:living_horizon::daily::Daily::new(3).unwrap(),
                 herobrine:None,
+                herobrine_search:None,
                 herobrine_daily:living_horizon::daily::Daily::new(4).unwrap(),
                 ufo_idle:0,
                 ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
@@ -695,7 +701,7 @@ fn scene_drawn(game:&Game<'_>,viewer:[f64;3],position:[f64;3])->bool {
     living_horizon::scene_range::drawn(across,near,far,loaded)
 }
 fn tick_ghost(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
-    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ghost=None;return;}
+    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ghost=None;if state.ghost_search.as_ref().is_some_and(|s|s.job.is_finished()){state.ghost_search=None;}return;}
     let v=[viewer.x,viewer.y,viewer.z];let Some((eye,direction))=game.aim() else{return;};
     if let Some(ghost)=state.ghost.as_mut() {
         let f=ghost.frame();let target=[f.position[0],f.position[1]+1.5,f.position[2]];let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
@@ -703,15 +709,35 @@ fn tick_ghost(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec
         let step=ghost.tick(v,|x,z,sampled| {let xi=x.floor() as i32;let zi=z.floor() as i32;if game.world.is_loaded_at(xi,sampled.floor() as i32,zi){ghost_ground(game,xi,zi,sampled)}else{Some(sampled)}},looked,drawn);
         if !step.active {state.ghost=None;}if step.newly_seen {let roll=ufo_random(state) as u32;if let Some(c)=state.calendar.as_mut() {if let Err(error)=c.daily_seen(3,roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;state.ghost=None;}}}return;
     }
+    if let Some(search)=state.ghost_search.as_ref() {
+        if !search.job.is_finished(){return;}
+        let search=state.ghost_search.take().unwrap();
+        if state.tick.saturating_sub(search.started)>400 || !state.calendar.as_ref().is_some_and(|c|c.calendar.daily_due(3)) || (0..3).map(|i|(eye[i]-search.eye[i]).powi(2)).sum::<f64>()>4. {return;}
+        let Ok(results)=search.job.join() else{return;};
+        for (i,ghost) in search.figures.into_iter().enumerate() {let p=ghost.frame().position;
+            if results.get(i)!=Some(&Some(true)) || !scene_drawn(game,v,p) || !ghost_sight(game,eye,[p[0],p[1]+1.4,p[2]]) {continue;}
+            start_ghost(state,ghost);return;
+        }return;
+    }
     let random=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_ref() else{return;};if !state.ghost_daily.due(&calendar.calendar,random){return;}
-    let far=320.;let walk=160+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.045;
+    let far=320.;let walk=160+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.045;let mut figures=Vec::new();let mut targets=Vec::new();
     for _ in 0..40 {let bearing=scene_unit(state)*std::f64::consts::TAU;let distance=22.+scene_unit(state)*(far-22.);let x=v[0]-bearing.sin()*distance;let z=v[2]+bearing.cos()*distance;let angle=scene_unit(state)*std::f64::consts::TAU;let dir=[-angle.sin(),angle.cos()];let mut heights=[0.;5];let mut ok=true;
         for k in 0..5 {let xx=(x+dir[0]*length*k as f64/4.).floor() as i32;let zz=(z+dir[1]*length*k as f64/4.).floor() as i32;let Some(y)=ghost_ground(game,xx,zz,if k==0 {v[1]}else{heights[k-1]}) else{ok=false;break;};if k>0 && (y-heights[k-1]).abs()>3. {ok=false;break;}heights[k]=y;}
-        if !ok || !scene_drawn(game,v,[x,heights[0],z]) || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);break;
+        if !ok || !scene_drawn(game,v,[x,heights[0],z]) || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}
+        let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};
+        if game.world.is_loaded_at(x.floor() as i32,heights[0].floor() as i32,z.floor() as i32){start_ghost(state,ghost);return;}
+        figures.push(ghost);targets.push([x,heights[0]+1.6,z]);
     }
+    if figures.is_empty(){return;}
+    let start=(f64::from(game.effective_render_distance().max(0))*16.-16.).max(2.);
+    if let Some(job)=living_horizon::distant_sight(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),eye,targets,start,1.) {state.ghost_search=Some(GhostSearch{job,figures,eye,started:state.tick});}
+
+}
+fn start_ghost(state:&mut State,ghost:living_horizon::ghost::Ghost) {
+    let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);
 }
 fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
-    if !living_horizon::easter_eggs_enabled() || state.world.1 != "minecraft:overworld" { state.herobrine=None; return; }
+    if !living_horizon::easter_eggs_enabled() || state.world.1 != "minecraft:overworld" {state.herobrine=None;if state.herobrine_search.as_ref().is_some_and(|s|s.job.is_finished()){state.herobrine_search=None;}return;}
     let v=[viewer.x,viewer.y,viewer.z]; let Some((eye,direction))=game.aim() else{return;};
     let terrain=f64::from(game.terrain_distance().max(0))*16.;
     if state.herobrine.is_some() {
@@ -727,17 +753,38 @@ fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry:
         if step.newly_seen {let roll=ufo_random(state) as u32;if let Some(c)=state.calendar.as_mut() {if let Err(error)=c.daily_seen(4,roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;state.herobrine=None;}}}
         return;
     }
+    if let Some(search)=state.herobrine_search.as_ref() {
+        if !search.job.is_finished(){return;}
+        let search=state.herobrine_search.take().unwrap();
+        if state.tick.saturating_sub(search.started)>400 || !state.calendar.as_ref().is_some_and(|c|c.calendar.daily_due(4)) || (0..3).map(|i|(eye[i]-search.eye[i]).powi(2)).sum::<f64>()>4. {return;}
+        let Ok(results)=search.job.join() else{return;};
+        for (i,p) in search.positions.into_iter().enumerate() {
+            if results.get(i*2)!=Some(&Some(true)) || results.get(i*2+1)!=Some(&Some(true)) || !scene_drawn(game,v,p) || !ghost_sight(game,eye,[p[0],p[1]+1.6,p[2]]) || !ghost_sight(game,eye,[p[0],p[1]+0.6,p[2]]) {continue;}
+            start_herobrine(game,state,v,p);return;
+        }return;
+    }
     let random=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_ref() else{return;};if !state.herobrine_daily.due(&calendar.calendar,random){return;}
     let far=terrain.min(400.);if far<=60. {return;}
-    let Some(kind)=game.res.player_type().clone() else{return;};
+    let mut positions=Vec::new();let mut targets=Vec::new();
     for _ in 0..48 {let angle=scene_unit(state)*std::f64::consts::TAU;let distance=60.+scene_unit(state)*(far-60.);let x=(v[0]-angle.sin()*distance).floor()+0.5;let z=(v[2]+angle.cos()*distance).floor()+0.5;
-        let Some(y)=ghost_ground(game,x as i32,z as i32,v[1]) else{continue;};
-        if !scene_drawn(game,v,[x,y,z]) || !ghost_sight(game,eye,[x,y+1.6,z]) || !ghost_sight(game,eye,[x,y+0.6,z]) {continue;}
-        let Some(animation)=living_horizon::herobrine::Herobrine::begin([x,y,z],v,false) else{continue;};let f=animation.frame();
-        let mut mob=Mob::new_remote(u32::MAX,kind.clone(),horizon_core::geometry::Vec3::new(x,y,z),f.yaw);
-        mob.skin=Some("entity/player/wide/steve".to_owned());mob.slim=false;mob.body_yaw=f.yaw;mob.previous_body_yaw=f.yaw;mob.head_yaw=f.yaw;mob.previous_head_yaw=f.yaw;
-        let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(4){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.herobrine=Some(HerobrineScene{animation,mob});break;
+        let Some(y)=ghost_ground(game,x as i32,z as i32,v[1]) else{continue;};let p=[x,y,z];
+        if !scene_drawn(game,v,p) || !ghost_sight(game,eye,[x,y+1.6,z]) || !ghost_sight(game,eye,[x,y+0.6,z]) {continue;}
+        if game.world.is_loaded_at(x as i32,y.floor() as i32,z as i32) {start_herobrine(game,state,v,p);return;}
+        positions.push(p);targets.push([x,y+1.6,z]);targets.push([x,y+0.6,z]);
     }
+    if positions.is_empty(){return;}
+    let start=(f64::from(game.effective_render_distance().max(0))*16.-16.).max(2.);
+    if let Some(job)=living_horizon::distant_sight(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),eye,targets,start,1.) {
+        state.herobrine_search=Some(HerobrineSearch{job,positions,eye,started:state.tick});
+    }
+
+}
+fn start_herobrine(game:&Game<'_>,state:&mut State,viewer:[f64;3],position:[f64;3]) {
+    let Some(kind)=game.res.player_type().clone() else{return;};
+    let Some(animation)=living_horizon::herobrine::Herobrine::begin(position,viewer,false) else{return;};let f=animation.frame();let [x,y,z]=position;
+    let mut mob=Mob::new_remote(u32::MAX,kind,horizon_core::geometry::Vec3::new(x,y,z),f.yaw);
+    mob.skin=Some("entity/player/wide/steve".to_owned());mob.slim=false;mob.body_yaw=f.yaw;mob.previous_body_yaw=f.yaw;mob.head_yaw=f.yaw;mob.previous_head_yaw=f.yaw;
+    let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(4){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.herobrine=Some(HerobrineScene{animation,mob});
 }
 // A local world's owner is the integrated server, not the client's temporary SaveDir.
 fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
