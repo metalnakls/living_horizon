@@ -7,6 +7,7 @@ pub enum Species {
     Goose,
     Raptor,
     Parrot,
+    Pigeon,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Bird {
@@ -87,6 +88,7 @@ pub struct Options {
     pub raptors: bool,
     pub bats: bool,
     pub parrots: bool,
+    pub pigeons: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -100,6 +102,7 @@ impl Default for Options {
             raptors: true,
             bats: true,
             parrots: true,
+            pigeons: true,
         }
     }
 }
@@ -165,7 +168,7 @@ impl Sky {
             }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
-            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots } {
+            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons } {
                 let positions: Vec<_> = f
                     .birds
                     .iter()
@@ -273,7 +276,7 @@ impl Sky {
             let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
-                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots }
+                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons }
                 || self
                     .flocks
                     .iter()
@@ -440,7 +443,7 @@ fn previous_flight_position(f: &Flock, b: &Flyer) -> [f64; 3] {
     p
 }
 /// Keep a flying figure at least four blocks from the player's body.
-fn keep_clear(position: [f64; 3], viewer: [f64; 3], eye_height: f64) -> [f64; 3] {
+pub fn keep_clear(position: [f64; 3], viewer: [f64; 3], eye_height: f64) -> [f64; 3] {
     let body_y = position[1].clamp(viewer[1], viewer[1] + eye_height);
     let dx = position[0] - viewer[0];
     let dy = position[1] - body_y;
