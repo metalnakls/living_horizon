@@ -135,6 +135,10 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         let state = state.as_mut().unwrap();
         update_shared(game, state);
+        if !living_horizon::offline_players_enabled() {
+            state.offline_players.clear();
+            state.offline_pages = Default::default();
+        }
         state.tick += 1;
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
@@ -917,6 +921,9 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
 
 fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::protocol::Players) {
     let offline = report.offline;
+    if offline && !living_horizon::offline_players_enabled() {
+        return;
+    }
     if !offline {
         state.last_player_news = Some(state.tick);
     }

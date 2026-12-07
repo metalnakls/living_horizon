@@ -2,7 +2,8 @@
 use std::{fs, io, path::Path};
 pub fn default_for(key: &str) -> Option<&'static str> {
     match key {
-        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players" => Some("true"),
+        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
+        | "offline_players" => Some("true"),
         "bird_density" => Some("100"),
         "bird_distance" => Some("800"),
         "bird_height" => Some("30"),
@@ -14,7 +15,8 @@ pub fn default_for(key: &str) -> Option<&'static str> {
 }
 fn valid(key: &str, value: &str) -> bool {
     match key {
-        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players" => {
+        "sky_birds" | "distant_mobs" | "distant_entities" | "distant_players"
+        | "offline_players" => {
             matches!(value, "true" | "false")
         }
         "bird_density" | "bird_distance" | "bird_height" | "bird_size" | "mob_distance"
@@ -88,6 +90,9 @@ mod tests {
     use super::*;
     #[test]
     fn ranges_have_original_defaults_and_reject_invalid_values() {
+        assert_eq!(default_for("offline_players"), Some("true"));
+        assert!(valid("offline_players", "true") && valid("offline_players", "false"));
+        assert!(!valid("offline_players", "invalid"));
         assert_eq!(default_for("bird_density"), Some("100"));
         assert_eq!(default_for("bird_distance"), Some("800"));
         assert_eq!(default_for("bird_height"), Some("30"));

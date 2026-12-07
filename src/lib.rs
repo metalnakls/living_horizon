@@ -23,6 +23,7 @@ thread_local! {
     static REPORTS: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
+    static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
     static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
     static FIGURES: Cell<distances::Visibility> = Cell::new(distances::Visibility::default());
@@ -39,6 +40,10 @@ pub fn clear_reports() {
     ANNOUNCED.set(false);
 }
 
+pub fn offline_players_enabled() -> bool {
+    OFFLINE_PLAYERS.get()
+}
+
 pub fn sky_birds_enabled() -> bool {
     SKY_BIRDS.get()
 }
@@ -53,6 +58,9 @@ pub fn bird_options() -> birds::Options {
     BIRD_OPTIONS.get()
 }
 fn sync_settings(host: &dyn mod_api::ClientHost) {
+    if let Some(value) = host.setting_bool("offline_players") {
+        OFFLINE_PLAYERS.set(value);
+    }
     if let Some(value) = host.setting_bool("sky_birds") {
         SKY_BIRDS.set(value);
     }
@@ -149,6 +157,7 @@ impl mod_api::Hooks for LivingHorizon {
             ));
         }
         for (key, label) in [
+            ("offline_players", "living_horizon.setting.offline_players"),
             ("distant_mobs", "living_horizon.setting.distant_mobs"),
             (
                 "distant_entities",
