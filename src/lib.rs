@@ -11,6 +11,7 @@ pub mod ghost_boat;
 pub mod ghost_villager;
 pub mod sect;
 pub mod statue;
+pub mod watcher;
 pub mod scene_range;
 pub mod perchers;
 pub mod gulls;
