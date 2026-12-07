@@ -1,6 +1,7 @@
 //! Stable, bounded on-disk representation of visual mob memories.
 use crate::paths::Ground;
-const MAGIC: &[u8; 4] = b"LHM1";
+const MAGIC: &[u8; 4] = b"LHM2";
+const LEGACY_MAGIC: &[u8; 4] = b"LHM1";
 const MAX_MOBS: usize = 4096;
 
 pub struct SavedMob {
@@ -16,6 +17,7 @@ pub struct SavedMob {
     pub color: u8,
     pub light: u32,
     pub ground: Option<Ground>,
+    pub passenger: bool,
 }
 fn push_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_be_bytes());
@@ -56,6 +58,7 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
         out.extend_from_slice(&m.age.to_be_bytes());
         out.extend_from_slice(&[m.variant, m.variant2, m.color]);
         out.extend_from_slice(&m.light.to_be_bytes());
+        out.push(u8::from(m.passenger));
         if let Some(g) = &m.ground {
             if !g.origin.iter().all(|n| n.is_finite()) {
                 return None;
@@ -105,7 +108,8 @@ impl<'a> Reader<'a> {
 }
 pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
     let mut r = Reader { rest: data };
-    if r.take(4)? != MAGIC {
+    let version = r.take(4)?;
+    if version != MAGIC && version != LEGACY_MAGIC {
         return None;
     }
     let count = u16::from_be_bytes(r.n()?) as usize;
@@ -132,6 +136,15 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
         let variant2 = r.u8()?;
         let color = r.u8()?;
         let light = u32::from_be_bytes(r.n()?);
+        let passenger = if version == MAGIC {
+            match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            }
+        } else {
+            false
+        };
         let ground = match r.u8()? {
             0 => None,
             1 => {
@@ -163,6 +176,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
             color,
             light,
             ground,
+            passenger,
         });
     }
     if !r.rest.is_empty() {
@@ -186,6 +200,7 @@ mod tests {
             variant2: 2,
             color: 3,
             light: 240,
+            passenger: true,
             ground: Some(Ground {
                 origin: [1.5, 64., 2.5],
                 heights: [64.; 289],
@@ -201,7 +216,20 @@ mod tests {
         assert_eq!(m.id, [1, 2, 3, 4]);
         assert_eq!(m.kind, "minecraft:cow");
         assert_eq!(m.age, -24000);
+        assert!(m.passenger);
         assert_eq!(m.ground.as_ref().unwrap().heights[0], 64.);
+    }
+    #[test]
+    fn legacy_snapshot_remains_readable() {
+        let mut m = [mob()];
+        let mut bytes = encode(&mut m).unwrap();
+        bytes[..4].copy_from_slice(LEGACY_MAGIC);
+        let passenger_offset = 6 + 16 + 2 + m[0].kind.len() + 24 + 12 + 4 + 3 + 4;
+        bytes.remove(passenger_offset);
+        let decoded = decode(&bytes).unwrap();
+        assert!(!decoded[0].passenger);
+        assert_eq!(decoded[0].id, m[0].id);
+        assert_eq!(decoded[0].ground.as_ref().unwrap().heights[0], 64.);
     }
     #[test]
     fn malformed_or_truncated_snapshots_are_rejected() {

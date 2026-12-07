@@ -172,11 +172,14 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 copy.previous_body_yaw = copy.body_yaw;
                 copy.previous_head_yaw = copy.head_yaw;
                 copy.previous_head_pitch = copy.head_pitch;
+                let riding = mob.extra.mount.is_some();
                 let previous = state
                     .memories
                     .get(&id)
                     .and_then(|picture| picture.plan.as_ref());
-                let plan = previous
+                let plan = (!riding)
+                    .then_some(previous)
+                    .flatten()
                     .filter(|plan| {
                         let a = plan.origin();
                         (a[0] - mob.position.x).hypot(a[2] - mob.position.z) < 0.75
@@ -184,7 +187,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                     })
                     .cloned()
                     .or_else(|| {
-                        if budget == 0
+                        if riding
+                            || budget == 0
                             || state
                                 .path_retry
                                 .get(&id)
@@ -226,9 +230,6 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 )
         });
         let boats = game.boats.iter().filter_map(|boat| {
-            if !boat.listed_passengers.is_empty() {
-                return None;
-            }
             let id = *game.persist.uuids.get(&boat.id)?;
             let kind = living_horizon::boats::Kind::from_entity_id(&boat.entity_type())?;
             let p = boat.position;
@@ -364,6 +365,7 @@ fn restore(game: &Game<'_>, state: &mut State) {
         mob.previous_head_yaw = saved.head_yaw;
         mob.head_pitch = saved.head_pitch;
         mob.previous_head_pitch = saved.head_pitch;
+        mob.extra.passenger = saved.passenger;
         mob.extra.age = saved.age;
         mob.extra.variant = saved.variant;
         mob.extra.variant2 = saved.variant2;
@@ -436,6 +438,7 @@ fn persist(state: &mut State, wait: bool) {
                 color: mob.extra.color,
                 light: picture.light,
                 ground: picture.plan.as_ref().map(|plan| plan.ground().clone()),
+                passenger: mob.extra.passenger,
             }
         })
         .collect();
@@ -456,6 +459,7 @@ fn persist(state: &mut State, wait: bool) {
                 color: 0,
                 light: boat.light,
                 ground: None,
+                passenger: false,
             }),
     );
     if saved.is_empty() && !state.had_revision {
