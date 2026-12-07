@@ -1,0 +1,47 @@
+id = "living_horizon"
+name = "Living Horizon"
+version = "0.20.0"
+description = "Private Minecraft Rust demo of distant living entities."
+authors = ["clixmods"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "80b6166ab07d0844cfa1f736a2e0ec550d861a97"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.module]]
+id = "bridge"
+file = "crates/horizon-client/src/game.rs"
+name = "living_horizon_bridge"
+source = "src/bridge.rs"
+
+[[native.mixin]]
+id = "observe"
+kind = "HEAD"
+target = "horizon_client::game::native_hooks::client_tick_post::Game<'_>::native_client_tick_post"
+helper = "src/mixins/tick.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
+[[native.mixin]]
+id = "draw"
+kind = "BEFORE_CALL"
+target = "horizon_client::game::Game<'_>::entity_geometry"
+selector = "self.mob_geometry"
+ordinal = 0
+require = 1
+helper = "src/mixins/draw.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "camera", ty = "glam::DVec3", value = "camera" },
+  { name = "alpha", ty = "f64", value = "alpha" },
+  { name = "out", ty = "&mut Vec<horizon_client::mesher::Vertex>", value = "&mut out" },
+]
+
+[[native.mixin]]
+id = "leave"
+kind = "HEAD"
+target = "horizon_client::game::remote::connection::Game<'_>::leave_server_with"
+helper = "src/mixins/leave.rs"

@@ -1,0 +1,8 @@
+fn draw(
+    game: &Game<'_>,
+    camera: glam::DVec3,
+    alpha: f64,
+    out: &mut Vec<horizon_client::mesher::Vertex>,
+) {
+    crate::game::living_horizon_bridge::draw(game, camera, alpha, out);
+}
