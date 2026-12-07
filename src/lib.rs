@@ -1,5 +1,6 @@
 pub mod pigeons;
 pub mod calendar;
+pub mod ufo;
 pub mod perchers;
 pub mod gulls;
 pub mod bats;
@@ -38,6 +39,7 @@ thread_local! {
     static REPORTS: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
+    static EASTER_EGGS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_NAMES: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIFE: Cell<bool> = const { Cell::new(true) };
@@ -77,6 +79,8 @@ pub fn offline_players_enabled() -> bool {
     OFFLINE_PLAYERS.get()
 }
 
+pub fn easter_eggs_enabled() -> bool { EASTER_EGGS.get() }
+
 pub fn sky_birds_enabled() -> bool {
     SKY_BIRDS.get()
 }
@@ -106,6 +110,7 @@ fn sync_settings(host: &dyn mod_api::ClientHost) {
     if let Some(value) = host.setting_bool("offline_players") {
         OFFLINE_PLAYERS.set(value);
     }
+    if let Some(value) = host.setting_bool("easter_eggs") { EASTER_EGGS.set(value); }
     if let Some(value) = host.setting_bool("sky_birds") {
         SKY_BIRDS.set(value);
     }
@@ -162,6 +167,7 @@ struct LivingHorizon;
 #[mod_api::horizon_mod]
 impl mod_api::Hooks for LivingHorizon {
     fn register(&self, registrar: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        let _ = registrar.register_setting(mod_api::SettingSpec::toggle("easter_eggs", "living_horizon.setting.easter_eggs", true));
         let _ = registrar.register_setting(
             mod_api::SettingSpec::toggle("sky_birds", "living_horizon.setting.sky_birds", true)
                 .tooltip("living_horizon.setting.sky_birds.tooltip"),

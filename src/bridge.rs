@@ -139,6 +139,7 @@ struct LongSurvey {
     return_target: Option<[i32;3]>,
 }
 
+struct UfoScene { animation:living_horizon::ufo::Ufo, cow:Mob }
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -147,6 +148,9 @@ struct State {
     save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     tick: u64,
     calendar: Option<living_horizon::calendar::Store>,
+    ufo: Option<UfoScene>,
+    ufo_idle:u32,
+    ufo_random:u64,
     sky: living_horizon::birds::Sky,
     pigeons: living_horizon::pigeons::Pigeons,
     gulls: living_horizon::gulls::Gulls,
@@ -231,6 +235,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 world,
                 tick: 0,
                 calendar,
+                ufo:None,
+                ufo_idle:0,
+                ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
                 sky: living_horizon::birds::Sky::new(seed as u64),
                 pigeons: living_horizon::pigeons::Pigeons::new(seed as u64 ^ 0x706967656f6e),
                 gulls: living_horizon::gulls::Gulls::new(seed as u64 ^ 0x67756c6c),
@@ -352,6 +359,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 idle(picture, *id, state.tick, viewer, game.view_scale());
             }
         }
+        tick_ufo(game,state,viewer,&live);
         for (name, player) in &mut state.online_players {
             animate_player(player);
             resolve_skin(game, name, player);
@@ -595,6 +603,48 @@ pub(super) fn observe(game: &mut Game<'_>) {
     });
 }
 
+fn ufo_random(state:&mut State)->u64 {state.ufo_random=state.ufo_random.wrapping_add(0x9e3779b97f4a7c15);let mut z=state.ufo_random;z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9);z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb);z^(z>>31)}
+fn ufo_ground(game:&Game<'_>,x:i32,z:i32,y:f64)->Option<f64> {
+    if game.world.is_loaded_at(x,y.floor() as i32,z) {
+        // MOTION_BLOCKING_NO_LEAVES: a canopy is not the ground beneath a cow.
+        let top=game.rain_height(x,z);let lowest=(y.floor() as i32).saturating_sub(3);
+        for by in (lowest..top).rev() {
+            if !game.world.is_loaded_at(x,by,z) {return None;}
+            let facts=game.res.facts().get(game.world.block(x,by,z));
+            if facts.fluid!=horizon_items::blocks::Fluid::None {return None;}
+            if game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref()) {continue;}
+            if let Some(bounds)=game.block_collision_shape([x,by,z]).bounds() {let surface=f64::from(by)+bounds.max_position().y;return ((surface-y).abs()<=1.5).then_some(surface);}
+        }
+        return None;
+    }
+    let (state,top)=living_horizon::distant_ground(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),x,z,y,3)?;
+    let facts=game.res.facts().get(horizon_world::registry::BlockStateId(state));
+    (facts.full_collision && facts.fluid==horizon_items::blocks::Fluid::None && !game.res.items().block_in_tag("minecraft:leaves",facts.name.as_ref()) && (f64::from(top)-y).abs()<=1.5).then_some(f64::from(top))
+}
+fn tick_ufo(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3,live:&HashSet<[i32;4]>) {
+    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ufo=None;return;}
+    let v=[viewer.x,viewer.y,viewer.z];
+    if let Some(scene)=state.ufo.as_mut() {
+        if !scene.animation.tick(v,1000.) {state.ufo=None;return;}
+        let f=scene.animation.frame();scene.cow.previous=scene.cow.position;scene.cow.position=horizon_core::geometry::Vec3::new(f.ground[0],f.cow_y,f.ground[2]);
+        scene.cow.previous_body_yaw=scene.cow.body_yaw;scene.cow.previous_head_yaw=scene.cow.head_yaw;
+        if f.cow_y>f.ground[1] && f.cow_visible {scene.cow.body_yaw+=2.5;scene.cow.head_yaw=scene.cow.body_yaw;scene.cow.yaw=scene.cow.body_yaw;}scene.cow.age=scene.cow.age.saturating_add(1);return;
+    }
+    state.ufo_idle=state.ufo_idle.saturating_add(1);
+    if state.ufo_idle<=1200 || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(1)) {return;}
+    let chance=if game.dark_outside(){36000}else{108000};if ufo_random(state)%chance!=0 {return;}state.ufo_idle=0;
+    let active=state.last_player_news.is_some_and(|last|state.tick.saturating_sub(last)<60);
+    let shared=state.shared.iter().filter(|(id,_)|active && !live.contains(*id));
+    let memories=state.memories.iter().filter(|(id,_)|!live.contains(*id) && !(active && state.shared.contains_key(*id)));
+    let candidates:Vec<_>=shared.chain(memories).filter_map(|(id,p)| {let m=&p.mob;if &*m.kind.id!="minecraft:cow" || m.is_baby(){return None;}Some((living_horizon::ufo::Cow{id:*id,position:[m.position.x,m.position.y,m.position.z],adult:true},m.clone()))}).collect();
+    let cows:Vec<_>=candidates.iter().map(|(cow,_)|*cow).collect();let limit=living_horizon::distances().mobs;let reach=if limit<=0. {400.}else{limit.min(400.)};
+    let Some(chosen)=living_horizon::ufo::choose_cow(&cows,v,f64::from(game.yaw),false,reach,ufo_random(state)) else{return;};
+    let Some((_,cow))=candidates.into_iter().find(|(c,_)|c.id==chosen.id) else{return;};
+    let mut ground=None;for _ in 0..8 {let a=(ufo_random(state)>>11) as f64/((1u64<<53) as f64)*std::f64::consts::TAU;let gap=2.2+(ufo_random(state)>>11) as f64/((1u64<<53) as f64);let x=chosen.position[0]+a.sin()*gap;let z=chosen.position[2]+a.cos()*gap;if let Some(y)=ufo_ground(game,x.floor() as i32,z.floor() as i32,chosen.position[1]) {ground=Some([x,y,z]);break;}}
+    let ground=ground.unwrap_or([chosen.position[0]+2.5,chosen.position[1],chosen.position[2]]);
+    let angle=(ground[0]-v[0]).atan2(ground[2]-v[2]);let turn=ufo_random(state)&1==0;let Some(animation)=living_horizon::ufo::Ufo::begin(ground,angle,turn) else{return;};
+    let roll=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_mut() else{return;};if let Err(error)=calendar.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ufo=Some(UfoScene{animation,cow});
+}
 // A local world's owner is the integrated server, not the client's temporary SaveDir.
 fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
     use horizon_client::server_terrain::level_dir;
@@ -3697,6 +3747,27 @@ fn bird_model(species: living_horizon::birds::Species) -> BirdModel {
     BirdModel { body, wings, hinge }
 }
 thread_local! { static BIRD_MODELS: [BirdModel; 8] = [bird_model(living_horizon::birds::Species::Starling),bird_model(living_horizon::birds::Species::Goose),bird_model(living_horizon::birds::Species::Raptor),bird_model(living_horizon::birds::Species::Pigeon),bird_model(living_horizon::birds::Species::Gull),bird_model(living_horizon::birds::Species::Robin),bird_model(living_horizon::birds::Species::Tit),bird_model(living_horizon::birds::Species::Duck)]; }
+fn draw_ufo(game:&Game<'_>,state:&State,camera:glam::DVec3,alpha:f64,out:&mut Vec<horizon_client::mesher::Vertex>) {
+    use horizon_client::mobs::anim::Poses;
+    let Some(scene)=state.ufo.as_ref() else{return;};let f=scene.animation.frame();let Some(rect)=game.gui.atlas.sprites.get("horizon/white") else{return;};let u=(rect.u0+rect.u1)*0.5;let v=(rect.v0+rect.v1)*0.5;let uv=[u,v,u,v];
+    let p=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha)-camera;let base=glam::Mat4::from_translation(p.as_vec3())*glam::Mat4::from_rotation_y((-f.heading).to_radians())*glam::Mat4::from_rotation_x(f.tilt.to_radians())*glam::Mat4::from_rotation_y(f.spin.to_radians());
+    let mut poses=Poses::pooled();let start=out.len();let posed=game.posed_vertices();game.mark_entity(start,"livinghorizon:scene");
+    let mut box_part=|lo:[f32;3],hi:[f32;3],rgb:u32,light:u32| {let part=bird_box("scene_box",lo.map(|x|x*16.),hi.map(|x|x*16.));poses.reset(&part);let color=0xff000000|((rgb&255)<<16)|(rgb&0xff00)|((rgb>>16)&255);horizon_client::mobs::render::draw(&part,base,&poses,uv,color,light,0,out);};
+    box_part([-4.,-1.6,-4.],[4.,-0.6,4.],0x696c76,240);box_part([-7.,-0.6,-7.],[7.,0.4,7.],0xc4c8d0,240);box_part([-5.,0.4,-5.],[5.,1.4,5.],0xa8acb6,240);box_part([-2.5,1.4,-2.5],[2.5,3.6,2.5],0x82d7eb,240);box_part([-2.,-2.1,-2.],[2.,-1.6,2.],0x96ffb4,240);
+    for i in 0..8 {let a=i as f32*std::f32::consts::TAU/8.;let x=a.cos()*7.2;let z=a.sin()*7.2;let colours=[0xff4646,0xffdc46,0x5aff78];let color=colours[(i+(f.spin as usize/35))%3];box_part([x-0.45,-0.45,z-0.45],[x+0.45,0.35,z+0.45],color,240);}
+    game.lit_posed_entity(start..out.len(),posed);
+    if f.beam>0.01 {
+        let beam_start=out.len();game.mark_translucent_entity(beam_start,"livinghorizon:scene_beam");
+        let center=glam::DVec3::from_array(f.previous).lerp(glam::DVec3::from_array(f.position),alpha);let bottom=f.ground[1];
+        let corners=[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.]];
+        let top_alpha=(110.*f.beam).clamp(0.,255.) as u32;let bottom_alpha=top_alpha/3;
+        for i in 0..4 {let a=corners[i];let b=corners[(i+1)%4];
+            for (x,y,z,opacity) in [(a[0]*2.,center.y-2.1,a[1]*2.,top_alpha),(b[0]*2.,center.y-2.1,b[1]*2.,top_alpha),(b[0]*3.6,bottom,b[1]*3.6,bottom_alpha),(a[0]*3.6,bottom,a[1]*3.6,bottom_alpha)] {
+                let point=glam::DVec3::new(center.x+x,y,center.z+z)-camera;out.push(horizon_client::mesher::Vertex{normal:[0;4],pos:point.as_vec3().to_array(),uv:[u,v],layer:0,color:(opacity<<24)|0x00beffaa,light:240,glint_uv:[0.,0.]});
+            }
+        }game.lit_posed_entity(beam_start..out.len(),posed);
+    }
+}
 fn draw_birds(
     game: &Game<'_>,
     state: &State,
@@ -3937,6 +4008,7 @@ pub(super) fn draw(
         if living_horizon::sky_birds_enabled() {
             draw_birds(game, state, camera, alpha, out);
         }
+        draw_ufo(game,state,camera,alpha,out);
         draw_boats(game, state, camera, alpha, active, &players, out);
         draw_player_carts(game, camera, alpha, active, &players, out);
         let players = players
@@ -3949,6 +4021,7 @@ pub(super) fn draw(
             .chain(mount_mobs.iter().map(|(_, mob, light)| (mob, *light)))
             .chain(state.bat_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
             .chain(state.parrot_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
+            .chain(state.ufo.as_ref().filter(|s|s.animation.frame().cow_visible).map(|s|(&s.cow,240)))
             .chain(players)
         {
             let start = out.len();
