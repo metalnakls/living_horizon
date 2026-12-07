@@ -71,6 +71,23 @@ pub fn safe_step(
     true
 }
 
+/// Keep guarding for the original 80 ticks after a visible threat disappears.
+#[derive(Clone, Default)]
+pub struct GuardState {
+    pub target: Option<[f64; 3]>,
+    until: u64,
+}
+impl GuardState {
+    pub fn scan(&mut self, tick: u64, target: Option<[f64; 3]>) {
+        self.target = target;
+        if target.is_some() {
+            self.until = tick.saturating_add(80);
+        }
+    }
+    pub fn active(&self, tick: u64) -> bool {
+        tick < self.until
+    }
+}
 /// Blocks the original offline-player activity can stop to look at.
 pub fn interesting(name: &str) -> bool {
     matches!(
@@ -196,6 +213,16 @@ impl Resting {
 mod tests {
     use super::*;
     use crate::paths::Ground;
+    #[test]
+    fn guarding_waits_before_calming() {
+        let mut g = GuardState::default();
+        assert!(!g.active(0));
+        g.scan(10, Some([2., 64., 0.]));
+        assert!(g.active(89));
+        g.scan(50, None);
+        assert!(g.active(89));
+        assert!(!g.active(90));
+    }
     #[test]
     fn recognizes_the_original_workstation_set() {
         assert!(interesting("minecraft:crafting_table"));

@@ -121,6 +121,78 @@ impl Ground {
         }
         None
     }
+    /// Choose the farthest reachable safe spot within four blocks, as the original guard does.
+    pub fn retreat_route(
+        &self,
+        from: [f64; 3],
+        threat: [f64; 3],
+        width: f64,
+        anchor: [f64; 3],
+        roam: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        use std::collections::{HashMap, VecDeque};
+        if !from
+            .iter()
+            .chain(threat.iter())
+            .chain(anchor.iter())
+            .all(|n| n.is_finite())
+            || !roam.is_finite()
+            || roam < 0.0
+        {
+            return None;
+        }
+        let start = (from[0].floor() as i32, from[2].floor() as i32);
+        let point = |p: (i32, i32)| -> Option<[f64; 3]> {
+            let x = f64::from(p.0) + 0.5;
+            let z = f64::from(p.1) + 0.5;
+            if (x - from[0]).hypot(z - from[2]) > 4.5 || (x - anchor[0]).hypot(z - anchor[2]) > roam
+            {
+                return None;
+            }
+            Some([x, self.walkable(x, z, width)?, z])
+        };
+        let first = point(start)?;
+        if (first[1] - from[1]).abs() > STEP {
+            return None;
+        }
+        let mut queue = VecDeque::from([start]);
+        let mut parent = HashMap::from([(start, start)]);
+        let mut best = None;
+        let mut farthest = 25.0;
+        while let Some(p) = queue.pop_front() {
+            let at = point(p)?;
+            let distance = (at[0] - threat[0]).powi(2) + (at[2] - threat[2]).powi(2);
+            if distance > farthest {
+                farthest = distance;
+                best = Some(p);
+            }
+            for next in [
+                (p.0 + 1, p.1),
+                (p.0 - 1, p.1),
+                (p.0, p.1 + 1),
+                (p.0, p.1 - 1),
+            ] {
+                if parent.contains_key(&next) {
+                    continue;
+                }
+                let Some(to) = point(next) else { continue };
+                if (to[1] - at[1]).abs() > STEP {
+                    continue;
+                }
+                parent.insert(next, p);
+                queue.push_back(next);
+            }
+        }
+        let mut at = best?;
+        let mut route = vec![point(at)?];
+        while at != start {
+            at = parent[&at];
+            route.push(point(at)?);
+        }
+        route.reverse();
+        Some(route)
+    }
+
     fn walkable(&self, x: f64, z: f64, width: f64) -> Option<f64> {
         let h = self.height(x, z)?;
         let half = (width / 2.0 - 0.1).max(0.2);
@@ -291,6 +363,43 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn retreat_routes_around_obstacles_without_crossing_unknown_ground() {
+        let mut ground = super::Ground {
+            origin: [0.5, 64., 0.5],
+            heights: [64.; 289],
+        };
+        // A wall immediately behind the player forces a sideways step before retreating.
+        ground.heights[7 * 17 + 8] = f64::NAN;
+        let route = ground
+            .retreat_route([0.5, 64., 0.5], [3., 64., 0.5], 0.6, [0.5, 64., 0.5], 8.)
+            .unwrap();
+        assert!(route.iter().any(|p| p[2] != 0.5));
+        assert!(route.iter().all(|p| ground.height(p[0], p[2]).is_some()));
+        let end = route.last().unwrap();
+        assert!((end[0] - 3.).hypot(end[2] - 0.5) > 5.);
+        assert!(route.iter().all(|p| (p[0] - 0.5).hypot(p[2] - 0.5) <= 4.5));
+    }
+    #[test]
+    fn retreat_stays_within_roam_and_refuses_inaccessible_ground() {
+        let mut ground = super::Ground {
+            origin: [0.5, 64., 0.5],
+            heights: [64.; 289],
+        };
+        assert!(
+            ground
+                .retreat_route([0.5, 64., 0.5], [3., 64., 0.5], 0.6, [0.5, 64., 0.5], 1.)
+                .is_none()
+        );
+        for (x, z) in [(7, 8), (9, 8), (8, 7), (8, 9)] {
+            ground.heights[x * 17 + z] = f64::NAN;
+        }
+        assert!(
+            ground
+                .retreat_route([0.5, 64., 0.5], [3., 64., 0.5], 0.6, [0.5, 64., 0.5], 8.)
+                .is_none()
+        );
+    }
+    #[test]
     fn routes_around_unknown_ground_and_rejects_unreachable_beds() {
         let mut ground = super::Ground {
             origin: [0.5, 64., 0.5],
@@ -309,9 +418,11 @@ mod tests {
             1
         );
         ground.heights[9 * 17 + 16] = f64::NAN;
-        assert!(ground
-            .route_adjacent([0.5, 64., 0.5], [3, 64, 0], 0.6)
-            .is_none());
+        assert!(
+            ground
+                .route_adjacent([0.5, 64., 0.5], [3, 64, 0], 0.6)
+                .is_none()
+        );
     }
 
     use super::*;

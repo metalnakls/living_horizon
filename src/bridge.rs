@@ -50,6 +50,16 @@ struct FarPlayer {
     mount: Option<PlayerMount>,
     resting: Option<living_horizon::resting::Resting>,
     reported_riding: bool,
+    guard: Option<Guard>,
+}
+
+#[derive(Clone)]
+struct Guard {
+    state: living_horizon::resting::GuardState,
+    held: [Option<horizon_items::items::ItemStack>; 2],
+    retreat: Vec<[f64; 3]>,
+    cursor: usize,
+    retry: u64,
 }
 
 #[derive(Clone)]
@@ -233,12 +243,21 @@ pub(super) fn observe(game: &mut Game<'_>) {
             resolve_skin(game, name, player);
         }
         let mut resting_budget = 2;
+        // Rotate a bounded number of sight checks through the entire offline crowd.
+        let mut guard_names: Vec<_> = state.offline_players.keys().cloned().collect();
+        guard_names.sort_unstable();
+        let count = guard_names.len();
+        let mut guard_scan = HashSet::new();
+        if count > 0 {
+            let start = ((state.tick as usize).wrapping_mul(32)) % count;
+            for i in 0..count.min(32) { guard_scan.insert(guard_names[(start + i) % count].clone()); }
+        }
         state.survey_queue.retain(|name| living_horizon::offline_life_enabled()
             && state.offline_players.get(name).is_some_and(|p| {
                 let Some(resting) = &p.resting else { return false; };
                 let a = resting.anchor;
                 let c = p.motion.position;
-                !p.reported_riding && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
+                !p.reported_riding && p.guard.is_none() && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
                     && game.world.is_loaded_at(c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32)
             }));
         if state.survey_job.as_ref().is_some_and(|job|
@@ -248,7 +267,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
         let mut claimed: HashSet<[i32; 3]> = state.offline_players.values()
             .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
         for (name, player) in &mut state.offline_players {
-            tick_resting(game, name, player, state.tick, &mut resting_budget, &mut claimed,
+            let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
+            let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
+            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
             resolve_skin(game, name, player);
@@ -1464,6 +1485,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 mount: None,
                 resting: None,
                 reported_riding: false,
+                guard: None,
             }
         });
         picture.reported_riding = player.riding;
@@ -1476,6 +1498,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 }
             }
         } else {
+            release_guard(&mut picture.mob, &mut picture.guard);
             picture.resting = None;
             // A sleeping visual copy can become an online player between reports.
             picture.mob.extra.ints[1] = 0;
@@ -1544,7 +1567,11 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                             &game.res.items().component_defaults,
                         )
                     });
-                picture.mob.extra.set_slot_stack(slot, item);
+                if slot < 2 && picture.guard.is_some() {
+                    picture.guard.as_mut().unwrap().held[slot] = item;
+                } else {
+                    picture.mob.extra.set_slot_stack(slot, item);
+                }
             }
             if look.textures.is_none() {
                 picture.mob.skin = None;
@@ -1794,11 +1821,166 @@ fn find_visit(
     None
 }
 
+fn release_guard(mob: &mut Mob, guard: &mut Option<Guard>) {
+    if let Some(guard) = guard.take() {
+        let [main, off] = guard.held;
+        mob.extra.set_slot_stack(0, main);
+        mob.extra.set_slot_stack(1, off);
+        mob.extra.using_item = 0;
+        mob.extra.using_off_hand = false;
+    }
+}
+
+fn tick_guard(
+    game: &Game<'_>,
+    _name: &str,
+    mob: &mut Mob,
+    motion: &mut living_horizon::player_motion::Motion,
+    guard: &mut Option<Guard>,
+    tick: u64,
+    scan: bool,
+    anchor: [f64; 3],
+    budget: &mut usize,
+) -> bool {
+    let position = motion.position;
+    let near = game.player.as_ref().is_some_and(|p| {
+        let dx = p.position.x - position[0];
+        let dz = p.position.z - position[2];
+        dx * dx + dz * dz
+            < if guard.is_some() {
+                64. * 64.
+            } else {
+                48. * 48.
+            }
+    });
+    if !near {
+        release_guard(mob, guard);
+        return false;
+    }
+    if scan {
+        let eye =
+            horizon_core::geometry::Vec3::new(position[0], position[1] + mob.dims().2, position[2]);
+        let world = game.mob_world_base(&[]);
+        let threat = game
+            .mobs
+            .iter()
+            .filter(|other| other.is_enemy() && other.health > 0.)
+            .filter_map(|other| {
+                let p = other.position;
+                let d = (p.x - position[0]).powi(2)
+                    + (p.y - position[1]).powi(2)
+                    + (p.z - position[2]).powi(2);
+                (d < 100.
+                    && world.line_of_sight(
+                        eye,
+                        horizon_core::geometry::Vec3::new(p.x, p.y + other.dims().2, p.z),
+                    ))
+                .then_some((d, [p.x, p.y, p.z]))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p);
+        if threat.is_some() && guard.is_none() {
+            *guard = Some(Guard {
+                state: Default::default(),
+                held: [
+                    mob.extra.slot_stack(0).cloned(),
+                    mob.extra.slot_stack(1).cloned(),
+                ],
+                retreat: Vec::new(),
+                cursor: 0,
+                retry: 0,
+            });
+            mob.extra.set_slot_stack(
+                0,
+                Some(horizon_items::items::ItemStack::new(
+                    "minecraft:iron_sword",
+                    1,
+                )),
+            );
+            mob.extra.set_slot_stack(
+                1,
+                Some(horizon_items::items::ItemStack::new("minecraft:shield", 1)),
+            );
+            mob.extra.using_item = 72000;
+            mob.extra.using_off_hand = true;
+        }
+        if let Some(guard) = guard.as_mut() {
+            guard.state.scan(tick, threat);
+        }
+    }
+    let Some(active) = guard.as_mut() else {
+        return false;
+    };
+    if !active.state.active(tick) {
+        release_guard(mob, guard);
+        return false;
+    }
+    mob.extra.passenger = false;
+    if let Some(threat) = active.state.target {
+        let dx = threat[0] - position[0];
+        let dz = threat[2] - position[2];
+        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+        if active.retreat.is_empty() && dx.hypot(dz) < 3.5 && tick >= active.retry && *budget > 0 {
+            *budget -= 1;
+            let mut here = mob.clone();
+            here.position =
+                horizon_core::geometry::Vec3::new(position[0], position[1], position[2]);
+            active.retreat = sample_ground(game, &here, true)
+                .and_then(|ground| {
+                    ground.retreat_route(
+                        position,
+                        threat,
+                        mob.dims().0,
+                        anchor,
+                        f64::from(living_horizon::offline_roam()),
+                    )
+                })
+                .unwrap_or_default();
+            active.cursor = 0;
+            active.retry = tick.saturating_add(20);
+        }
+        while active.cursor < active.retreat.len() {
+            let target = active.retreat[active.cursor];
+            let sx = target[0] - position[0];
+            let sz = target[2] - position[2];
+            let distance = sx.hypot(sz);
+            if distance < 0.02 {
+                active.cursor += 1;
+                continue;
+            }
+            let amount = distance.min(0.2);
+            let next = [
+                position[0] + sx / distance * amount,
+                target[1],
+                position[2] + sz / distance * amount,
+            ];
+            if within_roam(next, anchor) && safe_resting_step(game, mob, next) {
+                motion.local_step(next, yaw);
+            } else {
+                active.retreat.clear();
+                active.cursor = 0;
+                active.retry = tick.saturating_add(20);
+                motion.local_step(position, yaw);
+            }
+            return true;
+        }
+        active.retreat.clear();
+        active.cursor = 0;
+        motion.local_step(position, yaw);
+    } else {
+        active.retreat.clear();
+        active.cursor = 0;
+        motion.local_step(position, motion.head_yaw);
+    }
+    true
+}
+
 fn tick_resting(
     game: &Game<'_>,
     name: &str,
     player: &mut FarPlayer,
     tick: u64,
+    guard_scan: bool,
     budget: &mut usize,
     claimed: &mut HashSet<[i32; 3]>,
     survey_queue: &mut living_horizon::survey::Queue,
@@ -1841,6 +2023,9 @@ fn tick_resting(
     if !enabled || !loaded || player.reported_riding || night {
         resting.visit = None;
     }
+    if !enabled || !loaded || player.reported_riding {
+        release_guard(&mut player.mob, &mut player.guard);
+    }
     if !enabled && !player.reported_riding {
         resting.forget_plan();
         player.motion.snap(anchor);
@@ -1853,6 +2038,31 @@ fn tick_resting(
         player
             .motion
             .report(current, player.motion.head_yaw, 0., false);
+        return;
+    }
+    if tick_guard(
+        game,
+        name,
+        &mut player.mob,
+        &mut player.motion,
+        &mut player.guard,
+        tick,
+        guard_scan,
+        anchor,
+        budget,
+    ) {
+        if let Some(bed) = resting.bed.take() {
+            claimed.remove(&bed.head);
+            if bed.sleeping {
+                if let Some(&stand) = bed.route.last() {
+                    if safe_resting_step(game, &player.mob, stand) {
+                        player.motion.snap(stand);
+                    }
+                }
+            }
+        }
+        player.mob.extra.ints[1] = 0;
+        resting.visit = None;
         return;
     }
     // One active survey shares a fixed column budget across every offline player.
@@ -2130,10 +2340,14 @@ fn animate_player(player: &mut FarPlayer) {
     mob.extra.previous_velocity = mob.velocity;
     mob.velocity = horizon_core::geometry::Vec3::new(x - px, y - py, z - pz);
     mob.previous_body_yaw = mob.body_yaw;
-    mob.body_yaw = player
-        .mount
-        .as_ref()
-        .map_or(player.motion.body_yaw, |mount| mount.yaw + mount.rider_yaw);
+    mob.body_yaw = if player.guard.is_some() {
+        player.motion.head_yaw
+    } else {
+        player
+            .mount
+            .as_ref()
+            .map_or(player.motion.body_yaw, |mount| mount.yaw + mount.rider_yaw)
+    };
     mob.previous_yaw = mob.yaw;
     mob.yaw = player.motion.head_yaw;
     mob.previous_head_yaw = mob.head_yaw;
