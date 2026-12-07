@@ -54,6 +54,17 @@ struct FarPlayer {
     strike: Option<Strike>,
     gaze: Option<([f64; 3], u64)>,
     fishing: Option<Fishing>,
+    fuses: living_horizon::blast::Tracker,
+    flight: Option<FlightState>,
+}
+
+#[derive(Clone)]
+struct FlightState {
+    flight: living_horizon::blast::Flight,
+    landed: bool,
+    route: Vec<[f64;3]>,
+    cursor: usize,
+    failed: bool,
 }
 
 enum FishEffect { Splash([f64; 3], u32), Wake([f64; 3]) }
@@ -123,6 +134,7 @@ struct LongSurvey {
     shores: Vec<([i32; 3], [i32; 2], [f64; 3])>,
     chat_target: Option<[i32; 3]>,
     chat_spots: Vec<[i32; 3]>,
+    return_target: Option<[i32;3]>,
 }
 
 struct State {
@@ -292,7 +304,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         let chat_positions: HashMap<String,[f64;3]> = state.offline_players.iter().filter_map(|(name,p)| {
             let resting=p.resting.as_ref()?; let pos=p.motion.position; let viewer=game.player.as_ref()?;
             let dx=viewer.position.x-pos[0]; let dz=viewer.position.z-pos[2];
-            (living_horizon::offline_life_enabled() && !night && !p.reported_riding && p.guard.is_none() && p.strike.is_none() && p.fishing.is_none() && resting.bed.is_none() && resting.shelter.is_none()
+            (living_horizon::offline_life_enabled() && !night && !p.reported_riding && p.guard.is_none() && p.strike.is_none() && p.fishing.is_none() && p.flight.is_none() && resting.bed.is_none() && resting.shelter.is_none()
                 && dx*dx+dz*dz < 48.*48. && game.world.is_loaded_at(pos[0].floor() as i32,pos[1].floor() as i32,pos[2].floor() as i32)).then(|| (name.clone(),pos))
         }).collect();
         state.chats.retain(state.tick, |name| chat_positions.get(name).copied());
@@ -317,7 +329,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 let Some(resting) = &p.resting else { return false; };
                 let a = resting.anchor;
                 let c = p.motion.position;
-                !p.reported_riding && p.guard.is_none() && p.strike.is_none() && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
+                !p.reported_riding && (p.guard.is_none() || p.flight.as_ref().is_some_and(|f| f.landed)) && p.strike.is_none() && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
                     && game.world.is_loaded_at(c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32)
             }));
         if state.survey_job.as_ref().is_some_and(|job|
@@ -330,11 +342,19 @@ pub(super) fn observe(game: &mut Game<'_>) {
             .filter_map(|p| p.resting.as_ref()?.warm.as_ref().map(|w| w.spot)).collect();
         let mut fish_claimed: Vec<[i32; 3]> = state.offline_players.values().filter_map(|p| p.fishing.as_ref().map(|f| f.spot)).collect();
         let gazed = gaze_target(game, state);
+        let creepers: Vec<_> = game.mobs.iter().filter(|m| m.kind.species == horizon_client::mobs::Species::Creeper && !m.removed).map(|m| living_horizon::blast::Creeper { id:m.id, position:[m.position.x,m.position.y,m.position.z],swell:m.swell,max_swell:m.max_swell }).collect();
         let mut fish_effects = Vec::new();
         for (name, player) in &mut state.offline_players {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
-            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed, &mut warm_claimed, &mut fish_claimed, &mut fish_effects,
+            let position=player.motion.position;
+            let near=game.player.as_ref().is_some_and(|p| (p.position.x-position[0]).powi(2)+(p.position.z-position[2]).powi(2)<64.*64.);
+            let blast=if living_horizon::offline_life_enabled() && !player.reported_riding && player.flight.is_none() && near {
+                let eye=horizon_core::geometry::Vec3::new(position[0],position[1]+player.mob.dims().2,position[2]);
+                let world=game.mob_world_base(&[]);
+                player.fuses.tick(position,&creepers,scan,|p| world.line_of_sight(eye,horizon_core::geometry::Vec3::new(p[0],p[1],p[2]))).into_iter().next()
+            } else { player.fuses=Default::default(); None };
+            tick_resting(game, name, player, state.tick, scan, blast, &mut resting_budget, &mut claimed, &mut warm_claimed, &mut fish_claimed, &mut fish_effects,
                 state.chats.partner_mut(name), &chat_positions,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
@@ -1586,6 +1606,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 strike: None,
                 gaze: None,
                 fishing: None,
+                fuses: Default::default(),
+                flight: None,
             }
         });
         picture.reported_riding = player.riding;
@@ -1605,7 +1627,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             picture.mob.extra.ints[1] = 0;
             true
         };
-        if changed || player.riding { release_fishing(&mut picture); }
+        if changed || player.riding { release_fishing(&mut picture); picture.flight=None; picture.fuses=Default::default(); }
         if !player.riding {
             picture.mount = None;
         } else if let Some(mount) = &player.mount {
@@ -1748,6 +1770,9 @@ fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
 }
 
 fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
+    resting_collision(game,mob,next,true)
+}
+fn resting_collision(game: &Game<'_>, mob: &Mob, next: [f64;3], support: bool) -> bool {
     let (width, height, _) = mob.dims();
     living_horizon::resting::safe_step(
         |at, check| {
@@ -1773,12 +1798,12 @@ fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
                         && z.z > min[2]
                 }),
                 Check::Support { x, z, top } => {
-                    !facts.classes.iter().any(|c| c.ends_with("LeavesBlock"))
+                    !support || (!facts.classes.iter().any(|c| c.ends_with("LeavesBlock"))
                         && shape.boxes().iter().any(|b| {
                             let a = b.min_position();
                             let m = b.max_position();
                             x >= a.x && x <= m.x && z >= a.z && z <= m.z && (m.y - top).abs() < 0.01
-                        })
+                        }))
                 }
             }
         },
@@ -1786,6 +1811,20 @@ fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
         width,
         height,
     )
+}
+
+/// Highest safe support at or below an airborne figure, limited to loaded blocks.
+fn resting_floor(game: &Game<'_>, mob: &Mob, position: [f64;3]) -> Option<f64> {
+    let x=position[0].floor() as i32; let z=position[2].floor() as i32; let top=position[1].floor() as i32;
+    for y in (top.saturating_sub(4)..=top).rev() {
+        if !game.world.is_loaded_at(x,y,z) { return None; }
+        let at=[x,y,z];
+        if let Some(bounds)=game.block_collision_shape(at).bounds() {
+            let height=f64::from(y)+bounds.max_position().y;
+            if height <= position[1]+0.01 && safe_resting_step(game,mob,[position[0],height,position[2]]) { return Some(height); }
+        }
+    }
+    None
 }
 
 fn shore_at(game: &Game<'_>, spot: [i32; 3], side: [i32; 2]) -> Option<[f64; 3]> {
@@ -1980,7 +2019,7 @@ fn gaze_target(game: &Game<'_>, state: &State) -> Option<(String, [f64; 3])> {
 
 fn respond_to_gaze(game: &Game<'_>, p: &mut FarPlayer, eye: [f64;3], watched: bool) {
     p.mob.extra.crouching = false;
-    if p.guard.is_some() || p.strike.is_some() || p.mob.extra.ints[1] != 0 { return; }
+    if p.guard.is_some() || p.strike.is_some() || p.flight.is_some() || p.mob.extra.ints[1] != 0 { return; }
     let v = p.mob.position;
     let dx = eye[0]-v.x; let dz = eye[2]-v.z;
     let target = (-dx).atan2(dz).to_degrees() as f32;
@@ -2255,6 +2294,7 @@ fn tick_resting(
     player: &mut FarPlayer,
     tick: u64,
     guard_scan: bool,
+    blast: Option<[f64;3]>,
     budget: &mut usize,
     claimed: &mut HashSet<[i32; 3]>,
     warm_claimed: &mut HashSet<[i32; 3]>,
@@ -2316,6 +2356,7 @@ fn tick_resting(
         resting.visit = None;
     }
     if !enabled || !loaded || player.reported_riding {
+        player.flight = None;
         release_guard(&mut player.mob, &mut player.guard);
         if !enabled || !loaded {
             release_strike(&mut player.mob, &mut player.strike);
@@ -2347,7 +2388,37 @@ fn tick_resting(
             .report(current, player.motion.head_yaw, 0., false);
         return;
     }
-    if tick_guard(
+    if let Some(blast)=blast {
+        if let Some(bed)=resting.bed.take() {
+            claimed.remove(&bed.head);
+            if bed.sleeping { if let Some(&stand)=bed.route.last() { if safe_resting_step(game,&player.mob,stand) { player.motion.snap(stand); current=stand; } } }
+        }
+        player.mob.extra.ints[1]=0; player.mob.extra.passenger=false;
+        resting.visit=None; resting.shelter=None; resting.warm_request=false; resting.fish_request=false;
+        if let Some(warm)=resting.warm.take() { warm_claimed.remove(&warm.spot); }
+        if let Some(fish)=player.fishing.take() { fish_claimed.retain(|p| *p!=fish.spot); if let Some(g)=&mut player.guard { g.held[0]=fish.held; } else { player.mob.extra.set_slot_stack(0,fish.held); } }
+        release_strike(&mut player.mob,&mut player.strike);
+        if let Some(pair)=chat.as_deref_mut() { pair.failed=true; }
+        if player.guard.is_none() {
+            player.guard=Some(Guard { state:Default::default(), held:[player.mob.extra.slot_stack(0).cloned(),player.mob.extra.slot_stack(1).cloned()],retreat:Vec::new(),cursor:0,retry:0 });
+            player.mob.extra.set_slot_stack(0,Some(horizon_items::items::ItemStack::new("minecraft:iron_sword",1)));
+            player.mob.extra.set_slot_stack(1,Some(horizon_items::items::ItemStack::new("minecraft:shield",1)));
+            player.mob.extra.using_item=72000; player.mob.extra.using_off_hand=true;
+        }
+        if let Some(guard)=&mut player.guard { guard.state.scan(tick,Some(blast)); }
+        if let Some(flight)=living_horizon::blast::Flight::new(current,blast) { player.flight=Some(FlightState { flight,landed:false,route:Vec::new(),cursor:0,failed:false }); }
+    }
+    if let Some(f)=&mut player.flight {
+        if let Some(guard)=&mut player.guard { guard.state.scan(tick,Some(f.flight.blast)); }
+        if !f.landed {
+            let landed=f.flight.tick(|p|resting_collision(game,&player.mob,p,false), |p|resting_floor(game,&player.mob,p));
+            let pos=f.flight.position; let dx=f.flight.blast[0]-pos[0]; let dz=f.flight.blast[2]-pos[2];
+            player.motion.local_step(pos,(-dx).atan2(dz).to_degrees() as f32);
+            if landed { f.landed=true; survey_queue.request(name); }
+            return;
+        }
+    }
+    if player.flight.is_none() && tick_guard(
         game,
         name,
         &mut player.mob,
@@ -2408,7 +2479,7 @@ fn tick_resting(
         }
     }
     release_strike(&mut player.mob, &mut player.strike);
-    if let Some(pair)=chat.as_deref_mut() {
+    if player.flight.is_none() { if let Some(pair)=chat.as_deref_mut() {
         if pair.listener == name {
             if let Some(other)=chat_positions.get(&pair.caller) {
                 let dx=other[0]-current[0]; let dz=other[2]-current[2]; player.mob.extra.passenger=false;
@@ -2416,8 +2487,9 @@ fn tick_resting(
             } else { pair.failed=true; }
             return;
         }
-    }
-    let chat_target=chat.as_ref().and_then(|pair| chat_positions.get(&pair.listener)).map(|p| [p[0].floor() as i32,p[1].floor() as i32,p[2].floor() as i32]);
+    } }
+    let chat_target=if player.flight.is_some() { None } else { chat.as_ref().and_then(|pair| chat_positions.get(&pair.listener)).map(|p| [p[0].floor() as i32,p[1].floor() as i32,p[2].floor() as i32]) };
+    let return_target=player.flight.as_ref().filter(|f| f.landed).map(|f| [f.flight.home[0].floor() as i32,f.flight.home[1].floor() as i32,f.flight.home[2].floor() as i32]);
     // One active survey shares a fixed column budget across every offline player.
     if survey_queue.next() == Some(name) {
         let invalid = survey_job.as_ref().is_some_and(|job| {
@@ -2425,6 +2497,7 @@ fn tick_resting(
                 || job.anchor != anchor
                 || job.night != night
                 || job.chat_target != chat_target
+                || job.return_target != return_target
                 || job.seeking_cover != sheltering
                 || job.seeking_warm != (resting.warm_request && evening && !sheltering)
                 || job.seeking_fish != (resting.fish_request && !night && !sheltering && !resting.warm_request)
@@ -2457,6 +2530,7 @@ fn tick_resting(
                     shores: Vec::new(),
                     chat_target,
                     chat_spots: Vec::new(),
+                    return_target,
                 });
             }
             if let Some(job) = survey_job.as_mut() {
@@ -2533,7 +2607,7 @@ fn tick_resting(
                             }
                         })
                         .collect();
-                    let normal = if job.chat_target.is_none() && (night || (!job.seeking_cover && !job.seeking_warm && !job.seeking_fish)) { job.ground.route_to_any(current, &targets) } else { None };
+                    let normal = if job.return_target.is_none() && job.chat_target.is_none() && (night || (!job.seeking_cover && !job.seeking_warm && !job.seeking_fish)) { job.ground.route_to_any(current, &targets) } else { None };
                     if let Some((index, route)) = normal {
                         let target = targets[index];
                         if night {
@@ -2563,13 +2637,19 @@ fn tick_resting(
                             });
                         }
                     }
-                    if job.chat_target.is_some() {
+                    if let Some(target)=job.return_target {
+                        if let Some(f)=&mut player.flight {
+                            if let Some((_,route))=job.ground.route_to_any_cell(current,&[target]) { f.route=route; f.cursor=0; }
+                            else { f.failed=true; }
+                        }
+                    }
+                    if job.return_target.is_none() && job.chat_target.is_some() {
                         if let Some(pair)=chat.as_deref_mut() {
                             if let Some((_,route))=job.ground.route_to_any_cell(current,&job.chat_spots) { pair.route=route; pair.cursor=0; }
                             else { pair.failed=true; }
                         }
                     }
-                    if job.chat_target.is_none() && job.seeking_fish && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.return_target.is_none() && job.chat_target.is_none() && job.seeking_fish && resting.bed.is_none() && resting.visit.is_none() {
                         let shores: Vec<_> = job.shores.iter().copied().filter(|(spot,side,_)| living_horizon::fishing::available(*spot, fish_claimed) && shore_at(game,*spot,*side).is_some()).collect();
                         let spots: Vec<_> = shores.iter().map(|(spot,_,_)| *spot).collect();
                         if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
@@ -2578,7 +2658,7 @@ fn tick_resting(
                         }
                         resting.fish_request = false;
                     }
-                    if job.chat_target.is_none() && job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.return_target.is_none() && job.chat_target.is_none() && job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
                         let hearths: Vec<_> = job.hearths.iter().copied().filter(|(spot,at)| !warm_claimed.contains(spot) && game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name)).collect();
                         let spots: Vec<_> = hearths.iter().map(|(spot,_)| *spot).collect();
                         if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
@@ -2588,7 +2668,7 @@ fn tick_resting(
                         }
                         resting.warm_request = false;
                     }
-                    if job.chat_target.is_none() && job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
+                    if job.return_target.is_none() && job.chat_target.is_none() && job.seeking_cover && resting.bed.is_none() && resting.visit.is_none() {
                         let covers: Vec<_> = job.covers.iter().copied().filter(|at| covered(game, *at)).collect();
                         if let Some((index, route)) = job.ground.route_to_any_cell(current, &covers) {
                             resting.shelter = Some(living_horizon::resting::ShelterJourney { target: covers[index], route, cursor: 0 });
@@ -2600,6 +2680,19 @@ fn tick_resting(
                 }
             }
         }
+    }
+    if let Some(f)=&mut player.flight {
+        if f.failed { player.flight=None; return; }
+        if f.route.is_empty() { survey_queue.request(name); player.motion.local_step(current,player.motion.head_yaw); return; }
+        while f.cursor < f.route.len() {
+            let target=f.route[f.cursor]; let dx=target[0]-current[0]; let dz=target[2]-current[2]; let dist=dx.hypot(dz);
+            if dist<0.02 { f.cursor+=1; continue; }
+            let amount=dist.min(0.11); let next=[current[0]+dx/dist*amount,target[1],current[2]+dz/dist*amount];
+            if within_roam(next,anchor) && safe_resting_step(game,&player.mob,next) { player.motion.local_step(next,(-dx).atan2(dz).to_degrees() as f32); }
+            else { f.failed=true; }
+            return;
+        }
+        player.flight=None; return;
     }
     if let Some(pair)=chat.as_deref_mut() {
         let Some(other)=chat_positions.get(&pair.listener) else { pair.failed=true; return };

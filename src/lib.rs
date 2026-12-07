@@ -1,3 +1,4 @@
+pub mod blast;
 pub mod chat;
 pub mod fishing;
 pub mod aim;
