@@ -15,28 +15,26 @@ pub fn hit(
     reach: f64,
     block: f64,
 ) -> Option<f64> {
-    if !eye
-        .iter()
-        .chain(direction.iter())
-        .chain(feet.iter())
-        .all(|n| n.is_finite())
-        || !reach.is_finite()
-        || !block.is_finite()
-        || reach < 0.
-        || block < 0.
-    {
-        return None;
-    }
-    let length = direction.iter().map(|n| n * n).sum::<f64>().sqrt();
-    if (length - 1.).abs() > 1e-5 {
-        return None;
-    }
     let (half, height) = match pose {
         Pose::Standing => (0.4, 1.9),
         Pose::Sitting => (0.4, 1.3),
         Pose::Sleeping => (1.0, 0.5),
     };
-    let min = [feet[0] - half, feet[1] + 0.05, feet[2] - half];
+    ray_box(eye, direction, feet, half, height, 0.05, reach, block)
+}
+
+/// A glance notices a slightly wider figure within six blocks.
+pub fn gaze(eye: [f64; 3], direction: [f64; 3], feet: [f64; 3], pose: Pose, block: f64) -> Option<f64> {
+    let height = match pose { Pose::Standing => 1.9, Pose::Sitting => 1.3, Pose::Sleeping => 0.6 };
+    ray_box(eye, direction, feet, 0.5, height, 0.0, 6.0, block)
+}
+
+fn ray_box(eye: [f64; 3], direction: [f64; 3], feet: [f64; 3], half: f64, height: f64, bottom: f64, reach: f64, block: f64) -> Option<f64> {
+    if !eye.iter().chain(direction.iter()).chain(feet.iter()).all(|n| n.is_finite())
+        || !reach.is_finite() || !block.is_finite() || reach < 0. || block < 0. { return None; }
+    let length = direction.iter().map(|n| n * n).sum::<f64>().sqrt();
+    if (length - 1.).abs() > 1e-5 { return None; }
+    let min = [feet[0] - half, feet[1] + bottom, feet[2] - half];
     let max = [feet[0] + half, feet[1] + height, feet[2] + half];
     let mut enter = 0f64;
     let mut exit = reach.min(block);
@@ -81,6 +79,17 @@ mod tests {
         let eye = [0., 64.25, 0.9];
         assert!(hit(eye, dir, feet, Pose::Sleeping, 3., 3.).is_some());
         assert!(hit(eye, dir, feet, Pose::Standing, 3., 3.).is_none());
+    }
+    #[test]
+    fn gaze_uses_wider_six_block_pose_box_and_respects_walls() {
+        let eye = [0., 65., 0.45];
+        let dir = [1., 0., 0.];
+        let feet = [5., 64., 0.];
+        assert!(gaze(eye, dir, feet, Pose::Standing, 6.1).is_some());
+        assert!(hit(eye, dir, feet, Pose::Standing, 6., 6.1).is_none());
+        assert!(gaze(eye, dir, feet, Pose::Standing, 4.).is_none());
+        assert!(gaze(eye, dir, [7., 64., 0.], Pose::Standing, 8.).is_none());
+        assert!(gaze([0., 65.5, 0.], dir, feet, Pose::Sitting, 6.1).is_none());
     }
     #[test]
     fn rejects_invalid_and_unnormalized_rays() {

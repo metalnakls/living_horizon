@@ -52,6 +52,7 @@ struct FarPlayer {
     reported_riding: bool,
     guard: Option<Guard>,
     strike: Option<Strike>,
+    gaze: Option<([f64; 3], u64)>,
 }
 
 #[derive(Clone)]
@@ -274,12 +275,26 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         let mut claimed: HashSet<[i32; 3]> = state.offline_players.values()
             .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
+        let gazed = gaze_target(game, state);
         for (name, player) in &mut state.offline_players {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
             tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
+            let watched = gazed.as_ref().is_some_and(|(target, _)| target == name);
+            if watched {
+                player.gaze = Some((gazed.as_ref().unwrap().1, state.tick.saturating_add(30)));
+            }
+            if !living_horizon::offline_life_enabled() {
+                player.gaze = None;
+            }
+            if let Some((eye, until)) = player.gaze.filter(|(_, until)| state.tick < *until) {
+                respond_to_gaze(game, player, eye, watched);
+            } else {
+                player.gaze = None;
+                player.mob.extra.crouching = false;
+            }
             resolve_skin(game, name, player);
         }
         if state.tick != 1 && state.tick % 20 != 0 {
@@ -1495,6 +1510,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 reported_riding: false,
                 guard: None,
                 strike: None,
+                gaze: None,
             }
         });
         picture.reported_riding = player.riding;
@@ -1831,6 +1847,50 @@ fn find_visit(
         }
     }
     None
+}
+
+/// Select the nearest drawn offline figure in the unobstructed six-block glance ray.
+fn gaze_target(game: &Game<'_>, state: &State) -> Option<(String, [f64; 3])> {
+    if game.spectator() || !living_horizon::offline_players_enabled() || !living_horizon::offline_life_enabled() { return None; }
+    let (eye, direction) = game.aim()?;
+    let wall = game.clip_ray(eye, direction, 6.0).map(|hit|
+        (0..3).map(|i| (hit.point[i] - eye[i]).powi(2)).sum::<f64>().sqrt()
+    ).unwrap_or(6.000001);
+    let active = state.last_player_news.is_some_and(|last| state.tick.saturating_sub(last) < 60);
+    let selected = selected_players(game, state, glam::DVec3::from_array(eye), active);
+    let mut best: Option<(f64, &FarPlayer)> = None;
+    for &p in &selected {
+        if p.resting.is_none() { continue; }
+        let pose = if p.mob.extra.ints[1] != 0 { living_horizon::aim::Pose::Sleeping }
+            else if p.mob.extra.passenger && !p.reported_riding { living_horizon::aim::Pose::Sitting }
+            else { living_horizon::aim::Pose::Standing };
+        let v = p.mob.position;
+        if let Some(distance) = living_horizon::aim::gaze(eye, direction, [v.x,v.y,v.z], pose, wall) {
+            if best.is_none_or(|(old,_)| distance < old) { best = Some((distance,p)); }
+        }
+    }
+    let (_, chosen) = best?;
+    let name = state.offline_players.iter().find(|(_,p)| std::ptr::eq(*p,chosen))?.0.clone();
+    Some((name, eye))
+}
+
+fn respond_to_gaze(game: &Game<'_>, p: &mut FarPlayer, eye: [f64;3], watched: bool) {
+    p.mob.extra.crouching = false;
+    if p.guard.is_some() || p.strike.is_some() || p.mob.extra.ints[1] != 0 { return; }
+    let v = p.mob.position;
+    let dx = eye[0]-v.x; let dz = eye[2]-v.z;
+    let target = (-dx).atan2(dz).to_degrees() as f32;
+    let moving = (p.motion.position[0]-p.motion.previous[0]).hypot(p.motion.position[2]-p.motion.previous[2]) > 0.02;
+    let standing = !moving && !p.mob.extra.passenger && !p.reported_riding;
+    if standing {
+        p.mob.body_yaw = living_horizon::motion::approach_degrees(p.mob.previous_body_yaw, target);
+    }
+    let relative = (target - p.mob.body_yaw + 180.).rem_euclid(360.) - 180.;
+    let head_target = p.mob.body_yaw + relative.clamp(-75.,75.);
+    p.mob.head_yaw = living_horizon::motion::approach_degrees(p.mob.previous_head_yaw, head_target);
+    let pitch = (-(eye[1] - (v.y + 1.62))).atan2(dx.hypot(dz)).to_degrees() as f32;
+    p.mob.head_pitch = p.mob.previous_head_pitch + (pitch - p.mob.previous_head_pitch).clamp(-10.,10.);
+    p.mob.extra.crouching = watched && standing && relative.abs() < 30. && game.player.as_ref().is_some_and(|viewer| viewer.local_crouching);
 }
 
 /// A click on a drawn player is visual only; the normal game attack still proceeds.
