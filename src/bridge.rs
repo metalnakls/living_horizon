@@ -686,19 +686,28 @@ fn ghost_sight(game:&Game<'_>,eye:[f64;3],point:[f64;3])->bool {
     let delta=[point[0]-eye[0],point[1]-eye[1],point[2]-eye[2]];let distance=(delta.iter().map(|n|n*n).sum::<f64>()).sqrt();if !distance.is_finite() || distance<=0. {return false;}let direction=delta.map(|n|n/distance);
     game.clip_ray(eye,direction,distance).is_none_or(|hit| (0..3).map(|i|(hit.point[i]-eye[i]).powi(2)).sum::<f64>().sqrt()>=distance-0.05)
 }
+fn scene_drawn(game:&Game<'_>,viewer:[f64;3],position:[f64;3])->bool {
+    let across=(viewer[0]-position[0]).hypot(viewer[2]-position[2]);
+    let near=f64::from(game.effective_render_distance().max(0))*16.;
+    let far=f64::from(game.terrain_distance().max(0))*16.;
+    let x=position[0].floor() as i32;let z=position[2].floor() as i32;
+    let loaded=game.world.is_loaded_at(x,position[1].floor() as i32,z) && game.rain_height(x,z)>game.world.bottom_y();
+    living_horizon::scene_range::drawn(across,near,far,loaded)
+}
 fn tick_ghost(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
     if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.ghost=None;return;}
     let v=[viewer.x,viewer.y,viewer.z];let Some((eye,direction))=game.aim() else{return;};
     if let Some(ghost)=state.ghost.as_mut() {
         let f=ghost.frame();let target=[f.position[0],f.position[1]+1.5,f.position[2]];let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
-        let step=ghost.tick(v,|x,z,sampled| {let xi=x.floor() as i32;let zi=z.floor() as i32;if game.world.is_loaded_at(xi,sampled.floor() as i32,zi){ghost_ground(game,xi,zi,sampled)}else{Some(sampled)}},looked,true);
+        let drawn=scene_drawn(game,v,f.position);
+        let step=ghost.tick(v,|x,z,sampled| {let xi=x.floor() as i32;let zi=z.floor() as i32;if game.world.is_loaded_at(xi,sampled.floor() as i32,zi){ghost_ground(game,xi,zi,sampled)}else{Some(sampled)}},looked,drawn);
         if !step.active {state.ghost=None;}if step.newly_seen {let roll=ufo_random(state) as u32;if let Some(c)=state.calendar.as_mut() {if let Err(error)=c.daily_seen(3,roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;state.ghost=None;}}}return;
     }
     let random=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_ref() else{return;};if !state.ghost_daily.due(&calendar.calendar,random){return;}
     let far=320.;let walk=160+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.045;
     for _ in 0..40 {let bearing=scene_unit(state)*std::f64::consts::TAU;let distance=22.+scene_unit(state)*(far-22.);let x=v[0]-bearing.sin()*distance;let z=v[2]+bearing.cos()*distance;let angle=scene_unit(state)*std::f64::consts::TAU;let dir=[-angle.sin(),angle.cos()];let mut heights=[0.;5];let mut ok=true;
         for k in 0..5 {let xx=(x+dir[0]*length*k as f64/4.).floor() as i32;let zz=(z+dir[1]*length*k as f64/4.).floor() as i32;let Some(y)=ghost_ground(game,xx,zz,if k==0 {v[1]}else{heights[k-1]}) else{ok=false;break;};if k>0 && (y-heights[k-1]).abs()>3. {ok=false;break;}heights[k]=y;}
-        if !ok || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);break;
+        if !ok || !scene_drawn(game,v,[x,heights[0],z]) || !ghost_sight(game,eye,[x,heights[0]+1.6,z]) {continue;}let phase=scene_unit(state)*std::f64::consts::TAU;let Some(ghost)=living_horizon::ghost::Ghost::begin([x,heights[0],z],dir,heights,walk,phase) else{continue;};let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.daily_came(3){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost=Some(ghost);break;
     }
 }
 fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
@@ -708,10 +717,9 @@ fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry:
     if state.herobrine.is_some() {
         let roll=ufo_random(state) as u32;
         let scene=state.herobrine.as_mut().unwrap(); let f=scene.animation.frame();
-        let across=(v[0]-f.position[0]).hypot(v[2]-f.position[2]);
         let target=[f.position[0],f.position[1]+1.6,f.position[2]];
         let looked=living_horizon::ghost::looked_at(eye,direction,target) && ghost_sight(game,eye,target);
-        let drawn=across <= terrain && ghost_ground(game,f.position[0].floor() as i32,f.position[2].floor() as i32,f.position[1]).is_some();
+        let drawn=scene_drawn(game,v,f.position);
         let step=scene.animation.tick(v,drawn,looked,roll); let f=scene.animation.frame();
         scene.mob.previous_yaw=f.previous_yaw;scene.mob.previous_body_yaw=f.previous_yaw;scene.mob.previous_head_yaw=f.previous_yaw;
         scene.mob.yaw=f.yaw;scene.mob.body_yaw=f.yaw;scene.mob.head_yaw=f.yaw;scene.mob.age=f.age;
@@ -724,7 +732,7 @@ fn tick_herobrine(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry:
     let Some(kind)=game.res.player_type().clone() else{return;};
     for _ in 0..48 {let angle=scene_unit(state)*std::f64::consts::TAU;let distance=60.+scene_unit(state)*(far-60.);let x=(v[0]-angle.sin()*distance).floor()+0.5;let z=(v[2]+angle.cos()*distance).floor()+0.5;
         let Some(y)=ghost_ground(game,x as i32,z as i32,v[1]) else{continue;};
-        if !ghost_sight(game,eye,[x,y+1.6,z]) || !ghost_sight(game,eye,[x,y+0.6,z]) {continue;}
+        if !scene_drawn(game,v,[x,y,z]) || !ghost_sight(game,eye,[x,y+1.6,z]) || !ghost_sight(game,eye,[x,y+0.6,z]) {continue;}
         let Some(animation)=living_horizon::herobrine::Herobrine::begin([x,y,z],v,false) else{continue;};let f=animation.frame();
         let mut mob=Mob::new_remote(u32::MAX,kind.clone(),horizon_core::geometry::Vec3::new(x,y,z),f.yaw);
         mob.skin=Some("entity/player/wide/steve".to_owned());mob.slim=false;mob.body_yaw=f.yaw;mob.previous_body_yaw=f.yaw;mob.head_yaw=f.yaw;mob.previous_head_yaw=f.yaw;
