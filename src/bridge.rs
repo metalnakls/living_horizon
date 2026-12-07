@@ -1154,12 +1154,59 @@ fn player_in_range(player: &FarPlayer, camera: glam::DVec3) -> bool {
         )
 }
 
+/// Select figures once so every player and its mount share the same limit.
+fn selected_players<'a>(
+    game: &Game<'_>,
+    state: &'a State,
+    camera: glam::DVec3,
+    active: bool,
+) -> Vec<&'a FarPlayer> {
+    if !active {
+        return Vec::new();
+    }
+    let live: HashSet<_> = game
+        .mobs
+        .iter()
+        .filter_map(|m| game.remote_player_name(m.id))
+        .collect();
+    let rank = |name: &'a String, player: &'a FarPlayer| {
+        if live.contains(name.as_str()) || !player_in_range(player, camera) {
+            return None;
+        }
+        let p = player.mob.position;
+        Some((
+            (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared(),
+            name.as_str(),
+            player,
+        ))
+    };
+    let mut online: Vec<_> = state
+        .online_players
+        .iter()
+        .filter_map(|(name, player)| rank(name, player))
+        .collect();
+    let mut offline: Vec<_> = state
+        .offline_players
+        .iter()
+        .filter(|(name, _)| !state.online_players.contains_key(*name))
+        .filter_map(|(name, player)| rank(name, player))
+        .collect();
+    living_horizon::distances::nearest(&mut online, 256);
+    living_horizon::distances::nearest(&mut offline, 256);
+    online
+        .into_iter()
+        .chain(offline)
+        .map(|(_, _, player)| player)
+        .collect()
+}
+
 fn draw_boats(
     game: &Game<'_>,
     state: &State,
     camera: glam::DVec3,
     alpha: f64,
     active: bool,
+    players: &[&FarPlayer],
     out: &mut Vec<horizon_client::mesher::Vertex>,
 ) {
     use horizon_client::mobs::anim::Poses;
@@ -1168,26 +1215,9 @@ fn draw_boats(
         .iter()
         .filter_map(|b| game.persist.uuids.get(&b.id).copied())
         .collect();
-    let live_names: HashSet<_> = game
-        .mobs
-        .iter()
-        .filter_map(|m| game.remote_player_name(m.id))
-        .collect();
-    let players = state
-        .online_players
-        .iter()
-        .chain(
-            state
-                .offline_players
-                .iter()
-                .filter(|(name, _)| !state.online_players.contains_key(*name)),
-        )
-        .filter(|(name, player)| {
-            active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
-        });
     let mut player_boats = Vec::new();
     let mut claimed = HashSet::new();
-    for (_, player) in players {
+    for &player in players {
         let Some(boat) = &player.mount else { continue };
         let MountKind::Boat(kind) = &boat.kind else {
             continue;
@@ -1356,10 +1386,10 @@ fn draw_boats(
 
 fn draw_player_carts(
     game: &Game<'_>,
-    state: &State,
     camera: glam::DVec3,
     alpha: f64,
     active: bool,
+    players: &[&FarPlayer],
     out: &mut Vec<horizon_client::mesher::Vertex>,
 ) {
     if !active {
@@ -1382,26 +1412,9 @@ fn draw_player_carts(
         .iter()
         .filter_map(|cart| game.persist.uuids.get(&cart.id).copied())
         .collect();
-    let live_names: HashSet<_> = game
-        .mobs
-        .iter()
-        .filter_map(|mob| game.remote_player_name(mob.id))
-        .collect();
-    let players = state
-        .online_players
-        .iter()
-        .chain(
-            state
-                .offline_players
-                .iter()
-                .filter(|(name, _)| !state.online_players.contains_key(*name)),
-        )
-        .filter(|(name, player)| {
-            !live_names.contains(name.as_str()) && player_in_range(player, camera)
-        });
     let mut claimed = HashSet::new();
     let mut poses = horizon_client::mobs::anim::Poses::pooled();
-    for (_, player) in players.take(256) {
+    for &player in players {
         let Some(mount) = &player.mount else { continue };
         if !matches!(mount.kind, MountKind::Cart)
             || mount
@@ -1623,26 +1636,10 @@ pub(super) fn draw(
         let active = state
             .last_player_news
             .is_some_and(|last| state.tick.saturating_sub(last) < 60);
-        let live_names: HashSet<_> = game
-            .mobs
-            .iter()
-            .filter_map(|m| game.remote_player_name(m.id))
-            .collect();
-        let players = state
-            .online_players
-            .iter()
-            .chain(
-                state
-                    .offline_players
-                    .iter()
-                    .filter(|(name, _)| !state.online_players.contains_key(*name)),
-            )
-            .filter(|(name, player)| {
-                active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
-            });
+        let players = selected_players(game, state, camera, active);
         let mut mount_mobs = Vec::new();
         let mut claimed = HashSet::new();
-        for (_, player) in players {
+        for &player in &players {
             let Some(mount) = &player.mount else { continue };
             let MountKind::Mob(template) = &mount.kind else {
                 continue;
@@ -1741,27 +1738,11 @@ pub(super) fn draw(
         if living_horizon::sky_birds_enabled() {
             draw_birds(game, state, camera, alpha, out);
         }
-        draw_boats(game, state, camera, alpha, active, out);
-        draw_player_carts(game, state, camera, alpha, active, out);
-        let live_names: HashSet<_> = game
-            .mobs
-            .iter()
-            .filter_map(|m| game.remote_player_name(m.id))
-            .collect();
-        let players = state
-            .online_players
-            .iter()
-            .chain(
-                state
-                    .offline_players
-                    .iter()
-                    .filter(|(name, _)| !state.online_players.contains_key(*name)),
-            )
-            .filter(|(name, player)| {
-                active && !live_names.contains(name.as_str()) && player_in_range(player, camera)
-            })
-            .map(|(_, picture)| (&picture.mob, picture.light))
-            .take(256);
+        draw_boats(game, state, camera, alpha, active, &players, out);
+        draw_player_carts(game, camera, alpha, active, &players, out);
+        let players = players
+            .into_iter()
+            .map(|picture| (&picture.mob, picture.light));
         for (mob, light) in visible
             .into_iter()
             .take(512)
