@@ -1,7 +1,9 @@
 //! Stable, bounded on-disk representation of visual mob memories.
 use crate::paths::Ground;
-const MAGIC: &[u8; 4] = b"LHM2";
+const MAGIC: &[u8; 4] = b"LHM3";
+const V2_MAGIC: &[u8; 4] = b"LHM2";
 const LEGACY_MAGIC: &[u8; 4] = b"LHM1";
+const MAX_NBT: usize = 262_144;
 const MAX_MOBS: usize = 4096;
 
 pub struct SavedMob {
@@ -18,6 +20,7 @@ pub struct SavedMob {
     pub light: u32,
     pub ground: Option<Ground>,
     pub passenger: bool,
+    pub nbt: Option<Vec<u8>>,
 }
 fn push_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_be_bytes());
@@ -44,6 +47,25 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
         {
             return None;
         }
+        // Refuse the whole revision before allocating beyond the journal limit.
+        // Never truncate appearance data or replace a prior complete revision.
+        let nbt_len = m.nbt.as_ref().map_or(0, Vec::len);
+        let entry_len = 16
+            + 2
+            + m.kind.len()
+            + 24
+            + 12
+            + 4
+            + 3
+            + 4
+            + 1
+            + 1
+            + 4
+            + if m.ground.is_some() { 24 + 289 } else { 0 }
+            + nbt_len;
+        if out.len().saturating_add(entry_len) > crate::journal::MAX_RECORD {
+            return None;
+        }
         for id in m.id {
             out.extend_from_slice(&id.to_be_bytes());
         }
@@ -59,6 +81,12 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
         out.extend_from_slice(&[m.variant, m.variant2, m.color]);
         out.extend_from_slice(&m.light.to_be_bytes());
         out.push(u8::from(m.passenger));
+        if m.nbt
+            .as_ref()
+            .is_some_and(|b| b.is_empty() || b.len() > MAX_NBT)
+        {
+            return None;
+        }
         if let Some(g) = &m.ground {
             if !g.origin.iter().all(|n| n.is_finite()) {
                 return None;
@@ -79,6 +107,9 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
         } else {
             out.push(0);
         }
+        let nbt = m.nbt.as_deref().unwrap_or(&[]);
+        out.extend_from_slice(&(nbt.len() as u32).to_be_bytes());
+        out.extend_from_slice(nbt);
     }
     Some(out)
 }
@@ -107,9 +138,12 @@ impl<'a> Reader<'a> {
     }
 }
 pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
+    if data.len() > crate::journal::MAX_RECORD {
+        return None;
+    }
     let mut r = Reader { rest: data };
     let version = r.take(4)?;
-    if version != MAGIC && version != LEGACY_MAGIC {
+    if version != MAGIC && version != V2_MAGIC && version != LEGACY_MAGIC {
         return None;
     }
     let count = u16::from_be_bytes(r.n()?) as usize;
@@ -136,7 +170,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
         let variant2 = r.u8()?;
         let color = r.u8()?;
         let light = u32::from_be_bytes(r.n()?);
-        let passenger = if version == MAGIC {
+        let passenger = if version != LEGACY_MAGIC {
             match r.u8()? {
                 0 => false,
                 1 => true,
@@ -163,6 +197,19 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
             }
             _ => return None,
         };
+        let nbt = if version == MAGIC {
+            let len = u32::from_be_bytes(r.n()?) as usize;
+            if len > MAX_NBT {
+                return None;
+            }
+            if len == 0 {
+                None
+            } else {
+                Some(r.take(len)?.to_vec())
+            }
+        } else {
+            None
+        };
         mobs.push(SavedMob {
             id,
             kind,
@@ -177,6 +224,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
             light,
             ground,
             passenger,
+            nbt,
         });
     }
     if !r.rest.is_empty() {
@@ -201,6 +249,7 @@ mod tests {
             color: 3,
             light: 240,
             passenger: true,
+            nbt: Some(vec![10, 0, 0]),
             ground: Some(Ground {
                 origin: [1.5, 64., 2.5],
                 heights: [64.; 289],
@@ -217,17 +266,47 @@ mod tests {
         assert_eq!(m.kind, "minecraft:cow");
         assert_eq!(m.age, -24000);
         assert!(m.passenger);
+        assert_eq!(m.nbt.as_deref(), Some(&[10, 0, 0][..]));
         assert_eq!(m.ground.as_ref().unwrap().heights[0], 64.);
     }
     #[test]
-    fn legacy_snapshot_remains_readable() {
+    fn oversized_revision_is_rejected_without_truncating_a_mob() {
+        let mut mobs: Vec<_> = (0..33)
+            .map(|id| {
+                let mut m = mob();
+                m.id[0] = id;
+                m.nbt = Some(vec![1; MAX_NBT]);
+                m
+            })
+            .collect();
+        assert!(encode(&mut mobs).is_none());
+        assert!(
+            mobs.iter()
+                .all(|m| m.nbt.as_ref().unwrap().len() == MAX_NBT)
+        );
+        mobs.truncate(31);
+        let data = encode(&mut mobs).unwrap();
+        assert!(data.len() <= crate::journal::MAX_RECORD);
+        assert_eq!(decode(&data).unwrap().len(), 31);
+        assert!(decode(&vec![0; crate::journal::MAX_RECORD + 1]).is_none());
+    }
+    #[test]
+    fn legacy_snapshots_remain_readable() {
         let mut m = [mob()];
-        let mut bytes = encode(&mut m).unwrap();
-        bytes[..4].copy_from_slice(LEGACY_MAGIC);
+        m[0].nbt = None;
+        let mut v2 = encode(&mut m).unwrap();
+        v2[..4].copy_from_slice(V2_MAGIC);
+        v2.truncate(v2.len() - 4);
+        let decoded = decode(&v2).unwrap();
+        assert!(decoded[0].passenger);
+        assert!(decoded[0].nbt.is_none());
+        let mut v1 = v2;
+        v1[..4].copy_from_slice(LEGACY_MAGIC);
         let passenger_offset = 6 + 16 + 2 + m[0].kind.len() + 24 + 12 + 4 + 3 + 4;
-        bytes.remove(passenger_offset);
-        let decoded = decode(&bytes).unwrap();
+        v1.remove(passenger_offset);
+        let decoded = decode(&v1).unwrap();
         assert!(!decoded[0].passenger);
+        assert!(decoded[0].nbt.is_none());
         assert_eq!(decoded[0].id, m[0].id);
         assert_eq!(decoded[0].ground.as_ref().unwrap().heights[0], 64.);
     }

@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"LHREV001";
-const MAX_RECORD: usize = 8 * 1024 * 1024;
+pub const MAX_RECORD: usize = 8 * 1024 * 1024;
 
 fn checksum(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf29ce484222325u64, |h, b| {

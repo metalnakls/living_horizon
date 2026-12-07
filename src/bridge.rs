@@ -13,6 +13,7 @@ struct Picture {
     anchor_yaw: f32,
     anchor_head: f32,
     anchor_pitch: f32,
+    nbt: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -238,6 +239,14 @@ pub(super) fn observe(game: &mut Game<'_>) {
                         }
                         plan
                     });
+                let tag = horizon_client::entity_nbt::mob_to_nbt(
+                    mob, id, game.persist.raw.get(&mob.id), Some(game.pack.assets.registry),
+                    |other| game.persist.uuid_of(other),
+                );
+                let nbt = match horizon_core::nbt::write_network(&tag, horizon_core::nbt::Limits::saved()) {
+                    Ok(bytes) if bytes.len() <= 262_144 => Some(bytes),
+                    _ => { state.journal_blocked=true; eprintln!("Living Horizon: could not preserve mob appearance; leaving history untouched"); None }
+                };
                 Some((
                     id,
                     Picture {
@@ -247,6 +256,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                         anchor_yaw: mob.body_yaw,
                         anchor_head: mob.head_yaw,
                         anchor_pitch: mob.head_pitch,
+                        nbt,
                     },
                 ))
             })
@@ -386,12 +396,41 @@ fn restore(game: &Game<'_>, state: &mut State) {
             continue;
         };
         let [x, y, z] = saved.position;
-        let mut mob = Mob::new_remote(
-            0,
-            kind,
-            horizon_core::geometry::Vec3::new(x, y, z),
-            saved.yaw,
-        );
+        let mut mob = if let Some(bytes) = &saved.nbt {
+            let parsed = horizon_core::nbt::read_network(bytes, horizon_core::nbt::Limits::saved())
+                .ok()
+                .filter(|(_, used)| *used == bytes.len())
+                .and_then(|(tag, _)| {
+                    if horizon_client::entity_nbt::kind(&tag).as_deref()
+                        != Some(saved.kind.as_str())
+                    {
+                        return None;
+                    }
+                    horizon_client::entity_nbt::mob_from_nbt_remote(
+                        &tag,
+                        game.res.mob_types(),
+                        0,
+                        Some(game.pack.assets.registry),
+                    )
+                });
+            let Some(mob) = parsed else {
+                state.journal_blocked = true;
+                eprintln!(
+                    "Living Horizon: remembered mob data cannot be restored; leaving its history untouched"
+                );
+                continue;
+            };
+            mob
+        } else {
+            Mob::new_remote(
+                0,
+                kind,
+                horizon_core::geometry::Vec3::new(x, y, z),
+                saved.yaw,
+            )
+        };
+        mob.position = horizon_core::geometry::Vec3::new(x, y, z);
+        mob.previous = mob.position;
         mob.body_yaw = saved.yaw;
         mob.previous_body_yaw = saved.yaw;
         mob.head_yaw = saved.head_yaw;
@@ -416,6 +455,7 @@ fn restore(game: &Game<'_>, state: &mut State) {
                 anchor_yaw: saved.yaw,
                 anchor_head: saved.head_yaw,
                 anchor_pitch: saved.head_pitch,
+                nbt: saved.nbt,
             },
         ));
     }
@@ -472,6 +512,7 @@ fn persist(state: &mut State, wait: bool) {
                 light: picture.light,
                 ground: picture.plan.as_ref().map(|plan| plan.ground().clone()),
                 passenger: mob.extra.passenger,
+                nbt: picture.nbt.clone(),
             }
         })
         .collect();
@@ -493,6 +534,7 @@ fn persist(state: &mut State, wait: bool) {
                 light: boat.light,
                 ground: None,
                 passenger: false,
+                nbt: None,
             }),
     );
     if saved.is_empty() && !state.had_revision {
@@ -818,6 +860,7 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     mob,
                     light: 240,
                     plan,
+                    nbt: previous.and_then(|p| p.nbt.clone()),
                 },
             );
         }
