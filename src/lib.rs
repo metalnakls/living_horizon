@@ -4,6 +4,7 @@ pub mod distances;
 pub mod journal;
 pub mod memory;
 pub mod motion;
+pub mod offline_store;
 pub mod pages;
 pub mod paths;
 pub mod player_motion;

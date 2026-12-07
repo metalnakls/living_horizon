@@ -178,7 +178,7 @@ pub fn decode_mobs(data: &[u8]) -> Option<Mobs> {
     })
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub textures: Option<String>,
     pub signature: Option<String>,
@@ -186,7 +186,7 @@ pub struct Look {
     pub mca: Option<String>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mount {
     pub kind: String,
     pub nbt: String,
@@ -195,7 +195,7 @@ pub struct Mount {
     pub rider_yaw: f32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Player {
     pub name: String,
     pub position: [f64; 3],

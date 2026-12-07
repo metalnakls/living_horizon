@@ -77,6 +77,11 @@ struct State {
     shared: HashMap<[i32; 4], Picture>,
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
+    offline_book: living_horizon::offline_store::Book,
+    offline_journal: Option<std::path::PathBuf>,
+    offline_blocked: bool,
+    offline_dirty: bool,
+    offline_save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     offline_pages: living_horizon::pages::Pages<living_horizon::protocol::Player>,
     survey_queue: living_horizon::survey::Queue,
     survey_job: Option<LongSurvey>,
@@ -141,18 +146,25 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 shared: HashMap::new(),
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
+                offline_book: Default::default(),
+                offline_journal: journal_path(game, "livinghorizon:players").map(|p| p.with_file_name("players.lhjournal")),
+                offline_blocked: false,
+                offline_dirty: false,
+                offline_save_job: None,
                 offline_pages: Default::default(),
                 survey_queue: Default::default(),
                 survey_job: None,
             };
             restore(game, &mut fresh);
+            restore_offline(game, &mut fresh);
             *state = Some(fresh);
         }
         let state = state.as_mut().unwrap();
         update_shared(game, state);
         if !living_horizon::offline_players_enabled() {
             state.offline_players.clear();
-            state.offline_pages = Default::default();
+        } else if state.offline_players.is_empty() && !state.offline_book.visible().is_empty() {
+            rebuild_offline(game, state);
         }
         state.tick += 1;
         if !living_horizon::sky_birds_enabled() {
@@ -172,6 +184,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 raining,
                 options.distance,
             );
+        }
+        if state.tick % 100 == 0 {
+            persist_offline(state, false);
         }
         if state.tick % 6000 == 0 {
             persist(state, false);
@@ -499,7 +514,121 @@ fn restore(game: &Game<'_>, state: &mut State) {
     state.boat_memories.update(0, boats, |_| false);
 }
 
+fn restore_offline(game: &Game<'_>, state: &mut State) {
+    let Some(path) = state.offline_journal.as_ref() else {
+        return;
+    };
+    let versions = match living_horizon::journal::read(path) {
+        Ok(v) => v,
+        Err(error) => {
+            eprintln!("Living Horizon: could not read offline player history: {error}");
+            state.offline_blocked = true;
+            return;
+        }
+    };
+    if versions.damaged {
+        state.offline_blocked = true;
+    }
+    let Some(data) = versions.current else {
+        return;
+    };
+    let Some(players) = living_horizon::offline_store::decode(&data) else {
+        eprintln!("Living Horizon: offline player history is not understood; leaving it untouched");
+        state.offline_blocked = true;
+        return;
+    };
+    state.offline_book = living_horizon::offline_store::Book::from_saved(players);
+    rebuild_offline(game, state);
+    state.offline_dirty = false;
+}
+
+fn rebuild_offline(game: &Game<'_>, state: &mut State) {
+    let players = state.offline_book.visible();
+    update_players(
+        game,
+        state,
+        living_horizon::protocol::Players {
+            offline: true,
+            part: Some((0, 1)),
+            listed: true,
+            players,
+        },
+    );
+}
+
+fn append_offline(path: &std::path::Path, data: &[u8]) -> std::io::Result<bool> {
+    let before = living_horizon::journal::read(path)?;
+    if before.damaged {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "damaged offline history",
+        ));
+    }
+    let previous = match before.current {
+        Some(value) => value,
+        None => {
+            let empty = living_horizon::offline_store::encode(&[])
+                .ok_or_else(|| std::io::Error::other("cannot encode empty offline history"))?;
+            living_horizon::journal::append(path, &empty)?;
+            empty
+        }
+    };
+    let wrote = living_horizon::journal::append(path, data)?;
+    let after = living_horizon::journal::read(path)?;
+    if after.damaged
+        || after.current.as_deref() != Some(data)
+        || (previous != data && after.previous.as_deref() != Some(previous.as_slice()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "offline history readback failed",
+        ));
+    }
+    Ok(wrote)
+}
+
+fn persist_offline(state: &mut State, wait: bool) {
+    if let Some(job) = state.offline_save_job.take() {
+        if !wait && !job.is_finished() {
+            state.offline_save_job = Some(job);
+            return;
+        }
+        match job.join() {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!("Living Horizon: could not save offline player history: {error}");
+                state.offline_blocked = true;
+            }
+            Err(_) => {
+                eprintln!("Living Horizon: offline player writer stopped unexpectedly");
+                state.offline_blocked = true;
+            }
+        }
+    }
+    if state.offline_blocked || !state.offline_dirty {
+        return;
+    }
+    let Some(path) = state.offline_journal.clone() else {
+        return;
+    };
+    let Some(data) = living_horizon::offline_store::encode(&state.offline_book.saved()) else {
+        eprintln!("Living Horizon: could not encode offline player history; leaving it untouched");
+        state.offline_blocked = true;
+        return;
+    };
+    state.offline_dirty = false;
+    if wait {
+        if let Err(error) = append_offline(&path, &data) {
+            eprintln!("Living Horizon: could not save offline player history: {error}");
+            state.offline_blocked = true;
+        }
+    } else {
+        state.offline_save_job = Some(std::thread::spawn(move || append_offline(&path, &data)));
+    }
+}
+
 fn persist(state: &mut State, wait: bool) {
+    persist_offline(state, wait);
     if let Some(job) = state.save_job.take() {
         if !wait && !job.is_finished() {
             state.save_job = Some(job);
@@ -986,13 +1115,10 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
 
 fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::protocol::Players) {
     let offline = report.offline;
-    if offline && !living_horizon::offline_players_enabled() {
-        return;
-    }
     if !offline {
         state.last_player_news = Some(state.tick);
     }
-    let players = if offline {
+    let mut players = if offline {
         let Some((index, count)) = report.part else {
             return;
         };
@@ -1003,6 +1129,34 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
     } else {
         report.players
     };
+    if offline {
+        let own = game
+            .remote
+            .as_ref()
+            .map(|remote| remote.profile_name.as_str());
+        players.retain(|p| own.is_none_or(|name| !name.eq_ignore_ascii_case(&p.name)));
+        let online_recent = state
+            .last_player_news
+            .is_some_and(|last| state.tick.saturating_sub(last) < 60);
+        players.retain(|p| {
+            !online_recent
+                || !state
+                    .online_players
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(&p.name))
+        });
+        state.offline_dirty |= state.offline_book.merge(players);
+        players = state.offline_book.visible();
+    } else {
+        for p in &players {
+            if p.online {
+                state.offline_dirty |= state.offline_book.wake(&p.name);
+                state
+                    .offline_players
+                    .retain(|name, _| !name.eq_ignore_ascii_case(&p.name));
+            }
+        }
+    }
     let Some(kind) = game.res.player_type().clone() else {
         return;
     };
@@ -1756,9 +1910,6 @@ fn selected_players<'a>(
     camera: glam::DVec3,
     active: bool,
 ) -> Vec<&'a FarPlayer> {
-    if !active {
-        return Vec::new();
-    }
     let live: HashSet<_> = game
         .mobs
         .iter()
@@ -1778,12 +1929,19 @@ fn selected_players<'a>(
     let mut online: Vec<_> = state
         .online_players
         .iter()
+        .filter(|_| active)
         .filter_map(|(name, player)| rank(name, player))
         .collect();
     let mut offline: Vec<_> = state
         .offline_players
         .iter()
-        .filter(|(name, _)| !state.online_players.contains_key(*name))
+        .filter(|(name, _)| {
+            !active
+                || !state
+                    .online_players
+                    .keys()
+                    .any(|online| online.eq_ignore_ascii_case(name))
+        })
         .filter_map(|(name, player)| rank(name, player))
         .collect();
     living_horizon::distances::nearest(&mut online, 256);
