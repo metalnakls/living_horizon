@@ -723,8 +723,9 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             .or_else(|| other.get(&player.name).cloned());
         let mut picture = prior.unwrap_or_else(|| {
             let [x, y, z] = player.position;
+            // This visual copy must never be mistaken for the local player's model.
             let mob = Mob::new_remote(
-                0,
+                u32::MAX,
                 kind.clone(),
                 horizon_core::geometry::Vec3::new(x, y, z),
                 player.yaw,
@@ -743,6 +744,25 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             }
         });
         if let Some(look) = &player.look {
+            // Living Horizon sends MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD.
+            for slot in 0..6 {
+                let item = look
+                    .gear
+                    .get(slot)
+                    .filter(|text| !text.is_empty() && text.len() <= 8000)
+                    .and_then(|text| {
+                        let text = text.trim();
+                        let (tag, used) = horizon_core::nbt::parse_snbt(text).ok()?;
+                        if used != text.len() {
+                            return None;
+                        }
+                        horizon_items::item_nbt::item_from_nbt_in(
+                            &tag,
+                            &game.res.items().component_defaults,
+                        )
+                    });
+                picture.mob.extra.set_slot_stack(slot, item);
+            }
             if look.textures.is_none() {
                 picture.mob.skin = None;
                 picture.mob.slim = false;
@@ -914,15 +934,29 @@ pub(super) fn draw(
             let start = out.len();
             game.mark_entity(start, &mob.kind.id);
             let posed = game.posed_vertices();
-            horizon_client::mobs::render::render(
+            let worn = game.mob_armor_layers(mob);
+            let armor = if &*mob.kind.id == "minecraft:player" {
+                game.worn_armor_layers(mob)
+            } else {
+                Vec::new()
+            };
+            horizon_client::mobs::render::render_with(
                 mob,
                 alpha as f32,
                 camera,
                 &lookup,
                 light,
                 game.res.mob_data(),
+                &worn,
+                &armor,
                 out,
             );
+            game.mob_block_geometry(mob, camera, alpha, light, None, out);
+            if &*mob.kind.id == "minecraft:player" {
+                let chest = mob.extra.slot_id(horizon_items::equipment::CHEST);
+                game.player_cape_geometry(mob, chest, camera, alpha as f32, light, out);
+                game.player_elytra_geometry(mob, chest, camera, alpha as f32, light, out);
+            }
             game.lit_posed_entity(start..out.len(), posed);
         }
     });
