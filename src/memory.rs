@@ -69,6 +69,16 @@ impl<K: Eq + Hash + Clone, T> Memories<K, T> {
             .filter(move |(key, _)| !live.contains(*key))
             .map(|(_, m)| &m.entity)
     }
+    /// Update copies whose real entities are not currently present.
+    pub fn distant_mut<'a>(
+        &'a mut self,
+        live: &'a HashSet<K>,
+    ) -> impl Iterator<Item = (&'a K, &'a mut T)> + 'a {
+        self.entries
+            .iter_mut()
+            .filter(move |(key, _)| !live.contains(*key))
+            .map(|(key, m)| (&*key, &mut m.entity))
+    }
 }
 
 #[cfg(test)]
@@ -92,6 +102,18 @@ mod tests {
         );
         memory.update(4, [], |_| true);
         assert_eq!(memory.distant(&HashSet::new()).count(), 0);
+    }
+
+    #[test]
+    fn idle_updates_only_absent_entities() {
+        let mut memory = Memories::new(4);
+        memory.update(1, [(7, 100), (8, 200)], |_| false);
+        for (_, value) in memory.distant_mut(&HashSet::from([7])) {
+            *value += 1;
+        }
+        let mut values = memory.distant(&HashSet::new()).copied().collect::<Vec<_>>();
+        values.sort();
+        assert_eq!(values, [100, 201]);
     }
 
     #[test]

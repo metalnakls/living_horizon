@@ -58,6 +58,19 @@ pub(super) fn observe(game: &Game<'_>) {
         let state = state.as_mut().unwrap();
         update_shared(game, state);
         state.tick += 1;
+        let live: HashSet<_> = game
+            .mobs
+            .iter()
+            .filter_map(|mob| game.persist.uuids.get(&mob.id).copied())
+            .collect();
+        for (id, picture) in state.memories.distant_mut(&live) {
+            idle(picture, *id, state.tick, player.position, game.view_scale());
+        }
+        for (id, picture) in &mut state.shared {
+            if !live.contains(id) {
+                idle(picture, *id, state.tick, player.position, game.view_scale());
+            }
+        }
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
         }
@@ -105,6 +118,33 @@ pub(super) fn observe(game: &Game<'_>) {
                 )
         });
     });
+}
+
+// Copies have no simulation tick. Advance only their visual pose; no world entity is moved.
+fn idle(
+    picture: &mut Picture,
+    id: [i32; 4],
+    tick: u64,
+    viewer: horizon_core::geometry::Vec3,
+    scale: f64,
+) {
+    let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
+    let mob = &mut picture.mob;
+    mob.previous_head_yaw = mob.head_yaw;
+    mob.previous_head_pitch = mob.head_pitch;
+    mob.previous_limb_speed = mob.limb_speed;
+    mob.limb_speed *= 0.6;
+    mob.age = mob.age.wrapping_add(1);
+    let p = mob.position;
+    let distance =
+        ((p.x - viewer.x).powi(2) + (p.y - viewer.y).powi(2) + (p.z - viewer.z).powi(2)).sqrt();
+    let (w, h, _) = mob.dims();
+    let handover = (w + h + w) / 3.0 * 64.0 * scale;
+    let away = 1.0 - living_horizon::motion::home(distance, handover);
+    let target =
+        mob.body_yaw + living_horizon::motion::glance(seed, tick.wrapping_add(seed % 4000)) * away;
+    mob.head_yaw = living_horizon::motion::approach_degrees(mob.head_yaw, target);
+    mob.head_pitch *= 0.85;
 }
 
 const SHARED_MOBS: &[&str] = &[
@@ -203,9 +243,15 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 }
                 _ => {}
             }
-            state
-                .shared
-                .insert(uuid_words(entry.id), Picture { mob, light: 240 });
+            let id = uuid_words(entry.id);
+            if let Some(previous) = state.shared.get(&id) {
+                mob.age = previous.mob.age;
+                mob.head_yaw = previous.mob.head_yaw;
+                mob.previous_head_yaw = previous.mob.previous_head_yaw;
+                mob.head_pitch = previous.mob.head_pitch;
+                mob.previous_head_pitch = previous.mob.previous_head_pitch;
+            }
+            state.shared.insert(id, Picture { mob, light: 240 });
         }
         if state.shared.len() > 2048 {
             if let Some(player) = &game.player {
