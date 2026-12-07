@@ -35,6 +35,7 @@ struct PlayerMount {
 
 #[derive(Clone)]
 enum MountKind {
+    Cart,
     Boat(living_horizon::boats::Kind),
     Mob(Mob),
 }
@@ -884,6 +885,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             let kind = if let Some(kind) = living_horizon::boats::Kind::from_entity_id(&mount.kind)
             {
                 Some(MountKind::Boat(kind))
+            } else if mount.kind == "minecraft:minecart" {
+                Some(MountKind::Cart)
             } else if mount.nbt.len() <= 65535 {
                 let text = mount.nbt.trim();
                 horizon_core::nbt::parse_snbt(text)
@@ -1226,6 +1229,90 @@ fn draw_boats(
     }
 }
 
+fn draw_player_carts(
+    game: &Game<'_>,
+    state: &State,
+    camera: glam::DVec3,
+    alpha: f64,
+    active: bool,
+    out: &mut Vec<horizon_client::mesher::Vertex>,
+) {
+    if !active {
+        return;
+    }
+    let Some((_, model)) = game
+        .cart_models
+        .models
+        .iter()
+        .find(|(kind, _)| kind.id() == "minecraft:minecart")
+    else {
+        return;
+    };
+    let Some(rect) = game.gui.atlas.sprites.get("entity/minecart/minecart") else {
+        return;
+    };
+    let uv = [rect.u0, rect.v0, rect.u1, rect.v1];
+    let live: HashSet<_> = game
+        .carts
+        .iter()
+        .filter_map(|cart| game.persist.uuids.get(&cart.id).copied())
+        .collect();
+    let live_names: HashSet<_> = game
+        .mobs
+        .iter()
+        .filter_map(|mob| game.remote_player_name(mob.id))
+        .collect();
+    let players = state
+        .online_players
+        .iter()
+        .chain(
+            state
+                .offline_players
+                .iter()
+                .filter(|(name, _)| !state.online_players.contains_key(*name)),
+        )
+        .filter(|(name, _)| !live_names.contains(name.as_str()));
+    let mut claimed = HashSet::new();
+    let mut poses = horizon_client::mobs::anim::Poses::pooled();
+    for (_, player) in players.take(256) {
+        let Some(mount) = &player.mount else { continue };
+        if !matches!(mount.kind, MountKind::Cart)
+            || mount
+                .vehicle
+                .is_some_and(|id| live.contains(&id) || !claimed.insert(id))
+        {
+            continue;
+        }
+        let previous = player.motion.previous;
+        let current = player.motion.position;
+        let rider = std::array::from_fn(|i| previous[i] + (current[i] - previous[i]) * alpha);
+        let position = living_horizon::boats::mount_position(rider, mount.seat, mount.yaw);
+        let relative = glam::DVec3::from_array(position) - camera;
+        if relative.length_squared() > 4000.0 * 4000.0 {
+            continue;
+        }
+        let base =
+            glam::Mat4::from_translation(relative.as_vec3() + glam::Vec3::new(0.0, 0.375, 0.0))
+                * glam::Mat4::from_rotation_y((180.0 - mount.yaw).to_radians())
+                * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
+        poses.reset(model);
+        let start = out.len();
+        let posed = game.posed_vertices();
+        game.mark_entity(start, "minecraft:minecart");
+        horizon_client::mobs::render::draw(
+            model,
+            base,
+            &poses,
+            uv,
+            0xffff_ffff,
+            player.light,
+            0,
+            out,
+        );
+        game.lit_posed_entity(start..out.len(), posed);
+    }
+}
+
 pub(super) fn draw(
     game: &Game<'_>,
     camera: glam::DVec3,
@@ -1343,6 +1430,7 @@ pub(super) fn draw(
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         draw_boats(game, state, camera, alpha, active, out);
+        draw_player_carts(game, state, camera, alpha, active, out);
         let live_names: HashSet<_> = game
             .mobs
             .iter()
