@@ -671,6 +671,7 @@ fn uuid_words(id: u128) -> [i32; 4] {
 }
 
 fn update_shared(game: &Game<'_>, state: &mut State) {
+    let mut path_budget = 2;
     for report in living_horizon::take_reports() {
         let report = match report {
             living_horizon::Report::Mobs(report) => report,
@@ -788,6 +789,24 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     mob.limb_speed = previous.mob.limb_speed;
                     mob.previous_limb_speed = previous.mob.previous_limb_speed;
                     anchor_yaw = previous.anchor_yaw;
+                }
+            }
+            if plan.is_none()
+                && path_budget > 0
+                && !state
+                    .path_retry
+                    .get(&id)
+                    .is_some_and(|until| *until > state.tick)
+                && game
+                    .world
+                    .is_loaded_at(x.floor() as i32, y.floor() as i32, z.floor() as i32)
+            {
+                path_budget -= 1;
+                plan = ground_plan(game, &mob, id);
+                if plan.is_some() {
+                    state.path_retry.remove(&id);
+                } else {
+                    state.path_retry.insert(id, state.tick + 200);
                 }
             }
             state.shared.insert(
