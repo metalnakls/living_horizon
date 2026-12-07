@@ -1,7 +1,7 @@
 //! Stable, bounded on-disk representation of visual mob memories.
 use crate::paths::Ground;
 const MAGIC: &[u8; 4] = b"LHM1";
-const MAX_MOBS: usize = 2048;
+const MAX_MOBS: usize = 4096;
 
 pub struct SavedMob {
     pub id: [i32; 4],

@@ -1,3 +1,4 @@
+pub mod boats;
 pub mod journal;
 pub mod memory;
 pub mod motion;

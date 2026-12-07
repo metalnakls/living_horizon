@@ -16,6 +16,15 @@ struct Picture {
 }
 
 #[derive(Clone)]
+struct BoatPicture {
+    kind: living_horizon::boats::Kind,
+    position: [f64; 3],
+    yaw: f32,
+    light: u32,
+    underwater: bool,
+}
+
+#[derive(Clone)]
 struct FarPlayer {
     mob: Mob,
     light: u32,
@@ -33,6 +42,8 @@ struct State {
     last_player_news: Option<u64>,
     path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
+    boat_memories: Memories<[i32; 4], BoatPicture>,
+    shared_boats: HashMap<[i32; 4], BoatPicture>,
     shared: HashMap<[i32; 4], Picture>,
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
@@ -92,6 +103,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 last_player_news: None,
                 path_retry: HashMap::new(),
                 memories: Memories::new(2048),
+                boat_memories: Memories::new(2048),
+                shared_boats: HashMap::new(),
                 shared: HashMap::new(),
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
@@ -212,6 +225,37 @@ pub(super) fn observe(game: &mut Game<'_>) {
                     p.z.floor() as i32,
                 )
         });
+        let boats = game.boats.iter().filter_map(|boat| {
+            if !boat.listed_passengers.is_empty() {
+                return None;
+            }
+            let id = *game.persist.uuids.get(&boat.id)?;
+            let kind = living_horizon::boats::Kind::from_entity_id(&boat.entity_type())?;
+            let p = boat.position;
+            let light = game.world.light(
+                p.x.floor() as i32,
+                (p.y + 0.3).floor() as i32,
+                p.z.floor() as i32,
+            );
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            Some((
+                id,
+                BoatPicture {
+                    kind,
+                    position: [p.x, p.y, p.z],
+                    yaw: boat.yaw,
+                    light: packed,
+                    underwater: boat.under_water(),
+                },
+            ))
+        });
+        state.boat_memories.update(state.tick, boats, |picture| {
+            let [x, y, z] = picture.position;
+            (x - viewer.x).powi(2) + (z - viewer.z).powi(2) < 48.0 * 48.0
+                && game
+                    .world
+                    .is_loaded_at(x.floor() as i32, y.floor() as i32, z.floor() as i32)
+        });
     });
 }
 
@@ -284,7 +328,21 @@ fn restore(game: &Game<'_>, state: &mut State) {
         return;
     };
     let mut entries = Vec::new();
+    let mut boats = Vec::new();
     for saved in saved {
+        if let Some(kind) = living_horizon::boats::Kind::from_entity_id(&saved.kind) {
+            boats.push((
+                saved.id,
+                BoatPicture {
+                    kind,
+                    position: saved.position,
+                    yaw: saved.yaw,
+                    light: saved.light,
+                    underwater: saved.variant != 0,
+                },
+            ));
+            continue;
+        }
         let Some(kind) = game.res.mob_types().get(&saved.kind).cloned() else {
             // Do not save an incomplete projection over a revision whose mod is absent.
             state.journal_blocked = true;
@@ -327,6 +385,7 @@ fn restore(game: &Game<'_>, state: &mut State) {
         ));
     }
     state.memories.update(0, entries, |_| false);
+    state.boat_memories.update(0, boats, |_| false);
 }
 
 fn persist(state: &mut State, wait: bool) {
@@ -380,6 +439,25 @@ fn persist(state: &mut State, wait: bool) {
             }
         })
         .collect();
+    saved.extend(
+        state
+            .boat_memories
+            .iter()
+            .map(|(id, boat)| living_horizon::snapshot::SavedMob {
+                id: *id,
+                kind: boat.kind.entity_id(),
+                position: boat.position,
+                yaw: boat.yaw,
+                head_yaw: boat.yaw,
+                head_pitch: 0.0,
+                age: 0,
+                variant: u8::from(boat.underwater),
+                variant2: 0,
+                color: 0,
+                light: boat.light,
+                ground: None,
+            }),
+    );
     if saved.is_empty() && !state.had_revision {
         return;
     }
@@ -577,8 +655,31 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 || report.radius < 0.0
                 || (p.x - x).powi(2) + (p.z - z).powi(2) > radius2
         });
+        state.shared_boats.retain(|id, picture| {
+            let [px, _, pz] = picture.position;
+            ids.contains(id) || report.radius < 0.0 || (px - x).powi(2) + (pz - z).powi(2) > radius2
+        });
         for entry in report.mobs.into_iter().take(2048) {
             if entry.dimension != state.world.1 {
+                continue;
+            }
+            if let Some(kind) = living_horizon::boats::Kind::from_wire(entry.kind) {
+                let id = uuid_words(entry.id);
+                let previous = state
+                    .shared_boats
+                    .get(&id)
+                    .or_else(|| state.boat_memories.get(&id));
+                let yaw = previous.map_or(0.0, |p| p.yaw);
+                state.shared_boats.insert(
+                    id,
+                    BoatPicture {
+                        kind,
+                        position: entry.position,
+                        yaw,
+                        light: 240,
+                        underwater: previous.is_some_and(|p| p.underwater),
+                    },
+                );
                 continue;
             }
             let Some(name) = usize::try_from(entry.kind)
@@ -663,6 +764,19 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     plan,
                 },
             );
+        }
+        if state.shared_boats.len() > 2048 {
+            if let Some(viewer) = &game.player {
+                let mut entries: Vec<_> = state.shared_boats.drain().collect();
+                entries.sort_by(|(_, a), (_, b)| {
+                    let d = |p: &BoatPicture| {
+                        (p.position[0] - viewer.position.x).powi(2)
+                            + (p.position[2] - viewer.position.z).powi(2)
+                    };
+                    d(a).total_cmp(&d(b))
+                });
+                state.shared_boats.extend(entries.into_iter().take(2048));
+            }
         }
         if state.shared.len() > 2048 {
             if let Some(player) = &game.player {
@@ -854,6 +968,149 @@ fn animate_player(player: &mut FarPlayer) {
     mob.age = mob.age.wrapping_add(1);
 }
 
+fn draw_boats(
+    game: &Game<'_>,
+    state: &State,
+    camera: glam::DVec3,
+    alpha: f64,
+    active: bool,
+    out: &mut Vec<horizon_client::mesher::Vertex>,
+) {
+    use horizon_client::mobs::anim::Poses;
+    let live: HashSet<_> = game
+        .boats
+        .iter()
+        .filter_map(|b| game.persist.uuids.get(&b.id).copied())
+        .collect();
+    let mut hidden = live.clone();
+    if active {
+        hidden.extend(state.shared_boats.keys().copied());
+    }
+    let shared = state
+        .shared_boats
+        .iter()
+        .filter(|(id, _)| active && !live.contains(*id))
+        .map(|(_, p)| p);
+    let mut pictures: Vec<(f64, BoatPicture)> = shared
+        .chain(state.boat_memories.distant(&hidden))
+        .filter_map(|p| {
+            let d = (glam::DVec3::from_array(p.position) - camera).length_squared();
+            (d <= 4000.0 * 4000.0).then_some((d, p.clone()))
+        })
+        .collect();
+    // The vanilla boat renderer stops at its entity-distance cutoff, even while tracked.
+    let range = (1.375 + 0.5625 + 1.375) / 3.0 * 64.0 * game.view_scale();
+    for boat in &game.boats {
+        if game.hides_as_camera(boat.id) {
+            continue;
+        }
+        let p = boat.position;
+        let d = (glam::DVec3::new(p.x, p.y, p.z) - camera).length_squared();
+        if d < range * range || d > 4000.0 * 4000.0 {
+            continue;
+        }
+        let Some(kind) = living_horizon::boats::Kind::from_entity_id(&boat.entity_type()) else {
+            continue;
+        };
+        let p = boat.previous;
+        let q = boat.position;
+        let pos = [
+            p.x + (q.x - p.x) * alpha,
+            p.y + (q.y - p.y) * alpha,
+            p.z + (q.z - p.z) * alpha,
+        ];
+        let light = game.world.light(
+            q.x.floor() as i32,
+            (q.y + 0.3).floor() as i32,
+            q.z.floor() as i32,
+        );
+        let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+        pictures.push((
+            d,
+            BoatPicture {
+                kind,
+                position: pos,
+                yaw: boat.previous_yaw + (boat.yaw - boat.previous_yaw) * alpha as f32,
+                light: packed,
+                underwater: boat.under_water(),
+            },
+        ));
+    }
+    pictures.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut poses = Poses::pooled();
+    for (_, boat) in pictures.into_iter().take(256) {
+        let models = if boat.kind.chest {
+            &game.boat_models.chest_models
+        } else {
+            &game.boat_models.models
+        };
+        let Some(model) = models.get(boat.kind.wood) else {
+            continue;
+        };
+        let sprite = format!(
+            "entity/{}/{}",
+            if boat.kind.chest {
+                "chest_boat"
+            } else {
+                "boat"
+            },
+            boat.kind.wood
+        );
+        let Some(rect) = game.gui.atlas.sprites.get(&sprite) else {
+            continue;
+        };
+        let uv = [rect.u0, rect.v0, rect.u1, rect.v1];
+        let p = glam::DVec3::from_array(boat.position) - camera;
+        let base = glam::Mat4::from_translation(p.as_vec3() + glam::Vec3::new(0.0, 0.375, 0.0))
+            * glam::Mat4::from_rotation_y((180.0 - boat.yaw).to_radians())
+            * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
+            * glam::Mat4::from_rotation_y(90f32.to_radians());
+        poses.reset(model);
+        for (side, name) in [(0usize, "left_paddle"), (1, "right_paddle")] {
+            if poses.has(name) {
+                let pose = poses.get(name);
+                pose[3] = -std::f32::consts::PI * 5.0 / 24.0;
+                pose[4] = if side == 1 { std::f32::consts::PI } else { 0.0 };
+            }
+        }
+        let start = out.len();
+        let posed = game.posed_vertices();
+        game.mark_entity(start, &boat.kind.entity_id());
+        horizon_client::mobs::render::draw(
+            model,
+            base,
+            &poses,
+            uv,
+            0xffff_ffff,
+            boat.light,
+            0,
+            out,
+        );
+        if let Some(patch) = game.boat_models.water_patch.as_ref()
+            && boat.kind.wood != "bamboo"
+            && !boat.underwater
+        {
+            let white = game.gui.atlas.sprites.get("horizon/white").map_or(uv, |r| {
+                let (u, v) = ((r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0);
+                [u, v, u, v]
+            });
+            let mut patch_poses = Poses::pooled();
+            patch_poses.reset(patch);
+            horizon_client::mobs::render::draw(
+                patch,
+                base,
+                &patch_poses,
+                white,
+                0xffff_ffff,
+                boat.light,
+                horizon_client::gfx::WATER_MASK_OVERLAY,
+                out,
+            );
+        }
+        game.lit_posed_entity(start..out.len(), posed);
+    }
+}
+
 pub(super) fn draw(
     game: &Game<'_>,
     camera: glam::DVec3,
@@ -908,6 +1165,7 @@ pub(super) fn draw(
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        draw_boats(game, state, camera, alpha, active, out);
         let live_names: HashSet<_> = game
             .mobs
             .iter()
