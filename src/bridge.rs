@@ -52,6 +52,15 @@ struct FarPlayer {
     reported_riding: bool,
 }
 
+struct LongSurvey {
+    owner: String,
+    anchor: [f64; 3],
+    night: bool,
+    radius: i32,
+    ground: living_horizon::survey::Survey,
+    targets: Vec<[i32; 3]>,
+}
+
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -69,6 +78,8 @@ struct State {
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
     offline_pages: living_horizon::pages::Pages<living_horizon::protocol::Player>,
+    survey_queue: living_horizon::survey::Queue,
+    survey_job: Option<LongSurvey>,
 }
 
 thread_local! {
@@ -131,6 +142,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
                 offline_pages: Default::default(),
+                survey_queue: Default::default(),
+                survey_job: None,
             };
             restore(game, &mut fresh);
             *state = Some(fresh);
@@ -181,10 +194,23 @@ pub(super) fn observe(game: &mut Game<'_>) {
             resolve_skin(game, name, player);
         }
         let mut resting_budget = 2;
+        state.survey_queue.retain(|name| living_horizon::offline_life_enabled()
+            && state.offline_players.get(name).is_some_and(|p| {
+                let Some(resting) = &p.resting else { return false; };
+                let a = resting.anchor;
+                let c = p.motion.position;
+                !p.reported_riding && game.world.is_loaded_at(a[0].floor() as i32, a[1].floor() as i32, a[2].floor() as i32)
+                    && game.world.is_loaded_at(c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32)
+            }));
+        if state.survey_job.as_ref().is_some_and(|job|
+            state.survey_queue.next() != Some(job.owner.as_str())) {
+            state.survey_job = None;
+        }
         let mut claimed: HashSet<[i32; 3]> = state.offline_players.values()
             .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
         for (name, player) in &mut state.offline_players {
-            tick_resting(game, name, player, state.tick, &mut resting_budget, &mut claimed);
+            tick_resting(game, name, player, state.tick, &mut resting_budget, &mut claimed,
+                &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
             resolve_skin(game, name, player);
         }
@@ -569,6 +595,49 @@ fn persist(state: &mut State, wait: bool) {
     }
 }
 
+/// Sample one loaded column using the same clearance and collision rules as local paths.
+fn sample_loaded_column(
+    game: &Game<'_>,
+    x: i32,
+    z: i32,
+    reference_y: f64,
+    clearance: i32,
+) -> Option<f64> {
+    use horizon_items::blocks::Fluid;
+    let by = reference_y.floor() as i32;
+    if !game.world.is_loaded_at(x, by, z) {
+        return None;
+    }
+    let mut open = 0;
+    let mut nearest = f64::INFINITY;
+    let mut best = f64::NAN;
+    for y in (by - 4..=by + 6).rev() {
+        let state = game.world.block(x, y, z);
+        let facts = game.res.facts().get(state);
+        let wet = facts.fluid != Fluid::None;
+        let shape = game.block_collision_shape([x, y, z]);
+        let bounds = shape.bounds();
+        if bounds.is_none() && !wet {
+            open += 1;
+            continue;
+        }
+        if open >= clearance {
+            let top = y as f64 + bounds.map_or(1.0, |b| b.max_position().y);
+            let gap = (top - reference_y).abs();
+            if gap < nearest {
+                nearest = gap;
+                best = if wet || facts.classes.iter().any(|c| c.ends_with("LeavesBlock")) {
+                    f64::NAN
+                } else {
+                    top
+                };
+            }
+        }
+        open = 0;
+    }
+    best.is_finite().then_some(best)
+}
+
 fn sample_ground(
     game: &Game<'_>,
     mob: &Mob,
@@ -614,34 +683,8 @@ fn sample_ground(
                 }
                 continue;
             }
-            let mut open = 0;
-            let mut nearest = f64::INFINITY;
-            let mut best = f64::NAN;
-            for y in (by - 4..=by + 6).rev() {
-                let state = game.world.block(x, y, z);
-                let facts = game.res.facts().get(state);
-                let wet = facts.fluid != Fluid::None;
-                let shape = game.block_collision_shape([x, y, z]);
-                let bounds = shape.bounds();
-                if bounds.is_none() && !wet {
-                    open += 1;
-                    continue;
-                }
-                if open >= clearance {
-                    let top = y as f64 + bounds.map_or(1.0, |b| b.max_position().y);
-                    let gap = (top - p.y).abs();
-                    if gap < nearest {
-                        nearest = gap;
-                        best = if wet || facts.classes.iter().any(|c| c.ends_with("LeavesBlock")) {
-                            f64::NAN
-                        } else {
-                            top
-                        };
-                    }
-                }
-                open = 0;
-            }
-            heights[i * 17 + j] = best;
+            heights[i * 17 + j] =
+                sample_loaded_column(game, x, z, p.y, clearance).unwrap_or(f64::NAN);
         }
     }
     let own = 8 * 17 + 8;
@@ -1229,9 +1272,14 @@ fn available_bed(game: &Game<'_>, head: [i32; 3]) -> Option<(i32, f64)> {
     Some((facing, top))
 }
 
+fn within_roam(p: [f64; 3], anchor: [f64; 3]) -> bool {
+    (p[0] - anchor[0]).hypot(p[2] - anchor[2]) <= f64::from(living_horizon::offline_roam())
+}
+
 fn find_bed(
     game: &Game<'_>,
     mob: &Mob,
+    anchor: [f64; 3],
     claimed: &HashSet<[i32; 3]>,
 ) -> Option<living_horizon::resting::BedJourney> {
     let ground = sample_ground(game, mob, true)?;
@@ -1261,6 +1309,9 @@ fn find_bed(
             head,
             mob.dims().0,
         ) {
+            if !route.iter().all(|p| within_roam(*p, anchor)) {
+                continue;
+            }
             return Some(living_horizon::resting::BedJourney {
                 head,
                 facing,
@@ -1273,7 +1324,12 @@ fn find_bed(
     None
 }
 
-fn find_visit(game: &Game<'_>, mob: &Mob, seed: u64) -> Option<living_horizon::resting::Visit> {
+fn find_visit(
+    game: &Game<'_>,
+    mob: &Mob,
+    anchor: [f64; 3],
+    seed: u64,
+) -> Option<living_horizon::resting::Visit> {
     let ground = sample_ground(game, mob, true)?;
     let [x, y, z] = [
         mob.position.x.floor() as i32,
@@ -1310,6 +1366,9 @@ fn find_visit(game: &Game<'_>, mob: &Mob, seed: u64) -> Option<living_horizon::r
             *target,
             mob.dims().0,
         ) {
+            if !route.iter().all(|p| within_roam(*p, anchor)) {
+                continue;
+            }
             return Some(living_horizon::resting::Visit {
                 target: *target,
                 block: block.clone(),
@@ -1329,6 +1388,8 @@ fn tick_resting(
     tick: u64,
     budget: &mut usize,
     claimed: &mut HashSet<[i32; 3]>,
+    survey_queue: &mut living_horizon::survey::Queue,
+    survey_job: &mut Option<LongSurvey>,
 ) {
     let Some(resting) = &mut player.resting else {
         return;
@@ -1381,14 +1442,118 @@ fn tick_resting(
             .report(current, player.motion.head_yaw, 0., false);
         return;
     }
+    // One active survey shares a fixed column budget across every offline player.
+    if survey_queue.next() == Some(name) {
+        let invalid = survey_job.as_ref().is_some_and(|job| {
+            job.owner != name
+                || job.anchor != anchor
+                || job.night != night
+                || job.radius != living_horizon::offline_roam()
+        }) || resting.bed.is_some()
+            || resting.visit.is_some();
+        if invalid {
+            *survey_job = None;
+            survey_queue.finish(name);
+        } else {
+            if survey_job.is_none() {
+                *survey_job = Some(LongSurvey {
+                    owner: name.to_owned(),
+                    anchor,
+                    night,
+                    radius: living_horizon::offline_roam(),
+                    ground: living_horizon::survey::Survey::new(
+                        [anchor[0].floor() as i32, anchor[2].floor() as i32],
+                        living_horizon::offline_roam(),
+                    ),
+                    targets: Vec::new(),
+                });
+            }
+            if let Some(job) = survey_job.as_mut() {
+                let by = anchor[1].floor() as i32;
+                let done = job.ground.advance(96, |x, z| {
+                    let height = sample_loaded_column(game, x, z, anchor[1], 2);
+                    if game.world.is_loaded_at(x, by, z) && job.targets.len() < 4096 {
+                        for y in by.saturating_sub(4)..=by.saturating_add(6) {
+                            let at = [x, y, z];
+                            let matches = if night {
+                                available_bed(game, at).is_some() && !claimed.contains(&at)
+                            } else {
+                                living_horizon::resting::interesting(
+                                    &game.res.facts().get(game.world.block(x, y, z)).name,
+                                )
+                            };
+                            if matches {
+                                job.targets.push(at);
+                            }
+                        }
+                    }
+                    height
+                });
+                if done {
+                    let targets: Vec<_> = job
+                        .targets
+                        .iter()
+                        .copied()
+                        .filter(|at| {
+                            if night {
+                                !claimed.contains(at) && available_bed(game, *at).is_some()
+                            } else {
+                                game.world.is_loaded_at(at[0], at[1], at[2])
+                                    && living_horizon::resting::interesting(
+                                        &game
+                                            .res
+                                            .facts()
+                                            .get(game.world.block(at[0], at[1], at[2]))
+                                            .name,
+                                    )
+                            }
+                        })
+                        .collect();
+                    if let Some((index, route)) = job.ground.route_to_any(current, &targets) {
+                        let target = targets[index];
+                        if night {
+                            if let Some((facing, _)) = available_bed(game, target) {
+                                claimed.insert(target);
+                                resting.bed = Some(living_horizon::resting::BedJourney {
+                                    head: target,
+                                    facing,
+                                    route,
+                                    cursor: 0,
+                                    sleeping: false,
+                                });
+                            }
+                        } else {
+                            let block = game
+                                .res
+                                .facts()
+                                .get(game.world.block(target[0], target[1], target[2]))
+                                .name
+                                .to_string();
+                            resting.visit = Some(living_horizon::resting::Visit {
+                                target,
+                                block,
+                                route,
+                                cursor: 0,
+                                until: 0,
+                            });
+                        }
+                    }
+                    *survey_job = None;
+                    survey_queue.finish(name);
+                }
+            }
+        }
+    }
     if night && resting.bed.is_none() && tick >= resting.bed_retry && *budget > 0 {
         *budget -= 1;
         let mut here = player.mob.clone();
         here.position = horizon_core::geometry::Vec3::new(current[0], current[1], current[2]);
-        resting.bed = find_bed(game, &here, claimed);
+        resting.bed = find_bed(game, &here, anchor, claimed);
         resting.bed_retry = tick.saturating_add(200);
         if let Some(bed) = &resting.bed {
             claimed.insert(bed.head);
+        } else {
+            survey_queue.request(name);
         }
     }
     if let Some(bed) = &mut resting.bed {
@@ -1415,7 +1580,7 @@ fn tick_resting(
                 target[1],
                 current[2] + dz / distance * amount,
             ];
-            if safe_resting_step(game, &player.mob, next) {
+            if within_roam(next, anchor) && safe_resting_step(game, &player.mob, next) {
                 let yaw = (-dx).atan2(dz).to_degrees() as f32;
                 player.motion.local_step(next, yaw);
             } else {
@@ -1460,7 +1625,10 @@ fn tick_resting(
             *budget -= 1;
             let mut here = player.mob.clone();
             here.position = horizon_core::geometry::Vec3::new(current[0], current[1], current[2]);
-            resting.visit = find_visit(game, &here, roll);
+            resting.visit = find_visit(game, &here, anchor, roll);
+            if resting.visit.is_none() {
+                survey_queue.request(name);
+            }
         }
     }
     if let Some(visit) = &mut resting.visit {
@@ -1492,7 +1660,7 @@ fn tick_resting(
                 target[1],
                 current[2] + dz / distance * amount,
             ];
-            if safe_resting_step(game, &player.mob, next) {
+            if within_roam(next, anchor) && safe_resting_step(game, &player.mob, next) {
                 player
                     .motion
                     .local_step(next, (-dx).atan2(dz).to_degrees() as f32);

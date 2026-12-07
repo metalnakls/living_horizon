@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod resting;
 pub mod setting_history;
 pub mod snapshot;
+pub mod survey;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -27,6 +28,7 @@ thread_local! {
     static OFFLINE_PLAYERS: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIFE: Cell<bool> = const { Cell::new(true) };
     static OFFLINE_LIMIT: Cell<usize> = const { Cell::new(256) };
+    static OFFLINE_ROAM: Cell<i32> = const { Cell::new(50) };
     static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
     static DISTANCES: Cell<distances::Limits> = Cell::new(distances::Limits::default());
     static FIGURES: Cell<distances::Visibility> = Cell::new(distances::Visibility::default());
@@ -41,6 +43,10 @@ pub fn take_reports() -> Vec<Report> {
 pub fn clear_reports() {
     REPORTS.with(|reports| reports.borrow_mut().clear());
     ANNOUNCED.set(false);
+}
+
+pub fn offline_roam() -> i32 {
+    OFFLINE_ROAM.get()
 }
 
 pub fn offline_limit() -> usize {
@@ -69,6 +75,11 @@ pub fn bird_options() -> birds::Options {
     BIRD_OPTIONS.get()
 }
 fn sync_settings(host: &dyn mod_api::ClientHost) {
+    if let Some(value) = host.setting_f64("offline_roam") {
+        if value.is_finite() {
+            OFFLINE_ROAM.set((value.round() as i32).clamp(8, 128));
+        }
+    }
     if let Some(value) = host.setting_bool("offline_life") {
         OFFLINE_LIFE.set(value);
     }
@@ -173,6 +184,14 @@ impl mod_api::Hooks for LivingHorizon {
                 key, label, 0., 4000., 1., default,
             ));
         }
+        let _ = registrar.register_setting(mod_api::SettingSpec::range(
+            "offline_roam",
+            "living_horizon.setting.offline_roam",
+            8.,
+            128.,
+            1.,
+            50.,
+        ));
         let _ = registrar.register_setting(
             mod_api::SettingSpec::range(
                 "offline_limit",
