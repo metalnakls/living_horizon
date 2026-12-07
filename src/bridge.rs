@@ -3383,8 +3383,25 @@ struct BirdModel {
     wings: Vec<(horizon_client::mobs::Part, f32, f32, u32)>,
     hinge: f32,
 }
-fn bird_model(goose: bool) -> BirdModel {
-    let body = if goose {
+fn bird_model(species: living_horizon::birds::Species) -> BirdModel {
+    use living_horizon::birds::Species;
+    let goose = species == Species::Goose;
+    let body = if species == Species::Raptor {
+        vec![
+            ([-2.25,-1.75,-4.],[2.25,1.75,4.],0x6b4a2cu32),
+            ([-2.,-2.1,-3.],[2.,-1.4,3.5],0xd8c39a),
+            ([-2.05,-2.2,0.],[2.05,-1.9,1.],0x8a6038),
+            ([-1.75,-0.75,4.],[1.75,2.,7.],0x5e4026),
+            ([-0.55,0.4,7.],[0.55,1.15,7.5],0xe3b640),
+            ([-0.5,0.1,7.5],[0.5,1.,8.4],0x2a2a2a),
+            ([-0.4,-0.3,8.],[0.4,0.1,8.4],0x2a2a2a),
+            ([1.75,1.,5.6],[1.85,1.5,6.1],0x1a1208),
+            ([-1.85,1.,5.6],[-1.75,1.5,6.1],0x1a1208),
+            ([-1.75,-0.3,-8.5],[1.75,0.3,-4.],0x7a5634),
+            ([-1.8,-0.35,-6.],[1.8,0.35,-5.6],0x4a3020),
+            ([-1.8,-0.35,-7.6],[1.8,0.35,-7.2],0x4a3020),
+        ]
+    } else if goose {
         vec![
             ([-2.5, -2., -5.], [2.5, 2., 5.], 0x7d6f5eu32),
             ([-2.25, -2.4, -3.], [2.25, -1.6, 4.5], 0xcfc4b2),
@@ -3404,33 +3421,21 @@ fn bird_model(goose: bool) -> BirdModel {
         .enumerate()
         .map(|(i, (lo, hi, rgb))| (bird_box(&format!("bird_body_{i}"), lo, hi), rgb))
         .collect();
-    let (hinge, tip, edge, wing, tip_color) = if goose {
-        (2.5, 8., 12., 0x6e604fu32, 0x2e2a26u32)
-    } else {
-        (1.5, 5., 8., 0x30323cu32, 0x1e1f26u32)
-    };
+    let (hinge, tip, segments): (f32,f32,Vec<(f32,f32,f32,f32,u32)>) = if species == Species::Raptor {
+        (2.25,8.5,vec![(2.25,8.5,-3.,3.5,0x6b4a2c),(2.25,8.5,2.5,3.5,0x8a6a48),
+            (8.5,13.,1.,2.6,0x3a2a1c),(8.5,12.5,-0.9,0.7,0x3a2a1c),(8.5,11.5,-2.8,-1.2,0x3a2a1c)])
+    } else if goose { (2.5,8.,vec![(2.5,8.,-1.5,2.,0x6e604f),(8.,12.,-1.5,2.,0x2e2a26)]) }
+    else { (1.5,5.,vec![(1.5,5.,-1.5,2.,0x30323c),(5.,8.,-1.5,2.,0x1e1f26)]) };
     let mut wings = Vec::new();
     for side in [-1.0f32, 1.0] {
-        for (index, (inner, outer, rgb)) in [(hinge, tip, wing), (tip, edge, tip_color)]
-            .into_iter()
-            .enumerate()
-        {
-            let (lo, hi) = if side > 0.0 {
-                ([inner, -0.3, -1.5], [outer, 0.3, 2.])
-            } else {
-                ([-outer, -0.3, -1.5], [-inner, 0.3, 2.])
-            };
-            wings.push((
-                bird_box(&format!("wing_{side}_{index}"), lo, hi),
-                side,
-                if index == 1 { tip } else { 0.0 },
-                rgb,
-            ));
+        for (index, &(inner,outer,z0,z1,rgb)) in segments.iter().enumerate() {
+            let (lo,hi) = if side>0. { ([inner,-0.3,z0],[outer,0.3,z1]) } else { ([-outer,-0.3,z0],[-inner,0.3,z1]) };
+            wings.push((bird_box(&format!("wing_{side}_{index}"),lo,hi),side,if inner>=tip {tip} else {0.},rgb));
         }
     }
     BirdModel { body, wings, hinge }
 }
-thread_local! { static BIRD_MODELS: [BirdModel; 2] = [bird_model(false),bird_model(true)]; }
+thread_local! { static BIRD_MODELS: [BirdModel; 3] = [bird_model(living_horizon::birds::Species::Starling),bird_model(living_horizon::birds::Species::Goose),bird_model(living_horizon::birds::Species::Raptor)]; }
 fn draw_birds(
     game: &Game<'_>,
     state: &State,
@@ -3455,10 +3460,12 @@ fn draw_birds(
             if p.length_squared() > living_horizon::bird_options().distance.powi(2) {
                 continue;
             }
-            let model = &models[usize::from(bird.species == Species::Goose)];
+            let model = &models[match bird.species { Species::Starling=>0,Species::Goose=>1,Species::Raptor=>2 }];
+            let model_scale=if bird.species==Species::Raptor {16./26.} else {1.};
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((-bird.yaw).to_radians())
-                * glam::Mat4::from_scale(glam::Vec3::splat(bird.span));
+                * glam::Mat4::from_rotation_z(bird.bank.to_radians())
+                * glam::Mat4::from_scale(glam::Vec3::splat(bird.span*model_scale));
             let start = out.len();
             let posed = game.posed_vertices();
             game.mark_entity(start, "livinghorizon:bird");
