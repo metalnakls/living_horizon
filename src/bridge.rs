@@ -148,6 +148,7 @@ struct State {
     tick: u64,
     sky: living_horizon::birds::Sky,
     pigeons: living_horizon::pigeons::Pigeons,
+    gulls: living_horizon::gulls::Gulls,
     bats: living_horizon::bats::Bats,
     bat_mobs: HashMap<u64,Mob>,
     parrot_mobs: HashMap<u64,Mob>,
@@ -223,6 +224,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 tick: 0,
                 sky: living_horizon::birds::Sky::new(seed as u64),
                 pigeons: living_horizon::pigeons::Pigeons::new(seed as u64 ^ 0x706967656f6e),
+                gulls: living_horizon::gulls::Gulls::new(seed as u64 ^ 0x67756c6c),
                 bats: living_horizon::bats::Bats::new(seed as u64),
                 bat_mobs: HashMap::new(),
                 parrot_mobs: HashMap::new(),
@@ -261,6 +263,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
             state.pigeons.clear();
+            state.gulls.clear();
             state.bats.clear();
             state.bat_mobs.clear(); state.parrot_mobs.clear();
         } else if state.world.1 == "minecraft:overworld" {
@@ -295,6 +298,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
             let eye=game.player.as_ref().map_or(1.62,|p| f64::from(p.dimensions.eye_height));
             state.pigeons.tick([viewer.x,viewer.y,viewer.z],eye,options.distance,options.density,options.size,day<12000,raining,options.pigeons,
                 |x,z|pigeon_building(game,x,z,view_y),|x,z|pigeon_perch(game,x,z,view_y));
+            state.gulls.tick([viewer.x,viewer.y,viewer.z],eye,options.distance,options.density,options.size,day<12000,raining,options.gulls,
+                |x,z|gull_coast(game,x,z,view_y),|x,z|pigeon_perch(game,x,z,view_y));
             state.bats.tick([viewer.x,viewer.y,viewer.z],eye,day<12000,options.distance,options.density,options.bats,|x,z,y|bat_ceiling(game,x,z,y));
             if let Some(kind)=game.res.mob_types().get("minecraft:bat").cloned() {
                 let figures:Vec<_>=state.bats.bats().collect();
@@ -309,7 +314,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                     horizon_client::mobs::bat::setup_animation_states(mob);
                 }
             } else { state.bat_mobs.clear(); }
-        } else { state.sky.clear(); state.pigeons.clear(); state.bats.clear(); state.bat_mobs.clear(); state.parrot_mobs.clear(); }
+        } else { state.sky.clear(); state.pigeons.clear(); state.gulls.clear(); state.bats.clear(); state.bat_mobs.clear(); state.parrot_mobs.clear(); }
         if state.tick % 100 == 0 {
             persist_offline(state, false);
         }
@@ -1841,6 +1846,17 @@ fn pigeon_perch(game:&Game<'_>,x:i32,z:i32,view_y:i32)->Option<f64> {
     let height=f64::from(y)+bounds.max_position().y;
     if !height.is_finite() { return None; }
     Some(height)
+}
+/// A coastal loaded column, including both water and dry shore.
+fn gull_coast(game:&Game<'_>,x:i32,z:i32,view_y:i32)->Option<f64> {
+    if !game.world.is_loaded_at(x,view_y,z) {return None;}
+    let top=game.rain_height(x,z);let y=top.checked_sub(1)?;
+    if !game.world.is_loaded_at(x,y,z) {return None;}
+    let chunk=game.world.chunks.get(&(x >> 4,z >> 4))?;
+    let biome=&game.res.biomes().get(chunk.biome(x,top,z)).name;
+    if !["beach","ocean","shore"].iter().any(|part|biome.contains(part)) {return None;}
+    let facts=game.res.facts().get(game.world.block(x,y,z));
+    if facts.fluid==horizon_items::blocks::Fluid::Water {Some(f64::from(top))} else {pigeon_perch(game,x,z,view_y)}
 }
 /// A non-natural surface at least five blocks above a loaded neighboring column.
 fn pigeon_building(game:&Game<'_>,x:i32,z:i32,view_y:i32)->Option<f64> {
@@ -3584,6 +3600,8 @@ fn bird_model(species: living_horizon::birds::Species) -> BirdModel {
             ([-1.8,-0.35,-6.],[1.8,0.35,-5.6],0x4a3020),
             ([-1.8,-0.35,-7.6],[1.8,0.35,-7.2],0x4a3020),
         ]
+    } else if species == Species::Gull {
+        vec![([-1.9,-1.4,-3.8],[1.9,1.4,3.8],0xe8e8e4u32),([-1.15,-0.4,3.],[1.15,1.7,5.1],0xf3f3efu32),([-0.4,0.2,5.1],[0.4,0.65,6.6],0xd4a839u32),([-1.4,-0.3,-6.],[1.4,0.3,-3.8],0xc6c9cbu32)]
     } else if species == Species::Pigeon {
         vec![([-1.9,-1.5,-3.3],[1.9,1.5,3.3],0x858b90u32),([-1.2,-0.5,2.4],[1.2,1.8,4.6],0x656b72),([-0.35,0.2,4.6],[0.35,0.6,5.6],0x393c42),([-1.4,-0.3,-5.7],[1.4,0.3,-3.3],0x555b62)]
     } else if goose {
@@ -3609,7 +3627,8 @@ fn bird_model(species: living_horizon::birds::Species) -> BirdModel {
     let (hinge, tip, segments): (f32,f32,Vec<(f32,f32,f32,f32,u32)>) = if species == Species::Raptor {
         (2.25,8.5,vec![(2.25,8.5,-3.,3.5,0x6b4a2c),(2.25,8.5,2.5,3.5,0x8a6a48),
             (8.5,13.,1.,2.6,0x3a2a1c),(8.5,12.5,-0.9,0.7,0x3a2a1c),(8.5,11.5,-2.8,-1.2,0x3a2a1c)])
-    } else if species == Species::Pigeon { (1.9,5.5,vec![(1.9,5.5,-1.8,2.,0x777e84),(5.5,8.,-1.6,1.8,0x555b63)]) }
+    } else if species == Species::Gull { (1.9,7.,vec![(1.9,7.,-1.6,2.,0xc3c6c8),(7.,10.,-1.5,1.8,0x35383b)]) }
+    else if species == Species::Pigeon { (1.9,5.5,vec![(1.9,5.5,-1.8,2.,0x777e84),(5.5,8.,-1.6,1.8,0x555b63)]) }
     else if goose { (2.5,8.,vec![(2.5,8.,-1.5,2.,0x6e604f),(8.,12.,-1.5,2.,0x2e2a26)]) }
     else { (1.5,5.,vec![(1.5,5.,-1.5,2.,0x30323c),(5.,8.,-1.5,2.,0x1e1f26)]) };
     let mut wings = Vec::new();
@@ -3621,7 +3640,7 @@ fn bird_model(species: living_horizon::birds::Species) -> BirdModel {
     }
     BirdModel { body, wings, hinge }
 }
-thread_local! { static BIRD_MODELS: [BirdModel; 4] = [bird_model(living_horizon::birds::Species::Starling),bird_model(living_horizon::birds::Species::Goose),bird_model(living_horizon::birds::Species::Raptor),bird_model(living_horizon::birds::Species::Pigeon)]; }
+thread_local! { static BIRD_MODELS: [BirdModel; 5] = [bird_model(living_horizon::birds::Species::Starling),bird_model(living_horizon::birds::Species::Goose),bird_model(living_horizon::birds::Species::Raptor),bird_model(living_horizon::birds::Species::Pigeon),bird_model(living_horizon::birds::Species::Gull)]; }
 fn draw_birds(
     game: &Game<'_>,
     state: &State,
@@ -3640,14 +3659,15 @@ fn draw_birds(
     let mut poses = Poses::pooled();
     BIRD_MODELS.with(|models| {
         let pigeons=state.pigeons.figures().map(|f| living_horizon::birds::Bird { id:0,variant:0,position:f.position,previous:f.previous,yaw:f.yaw,span:f.size,wing:if f.perched {80.} else {f.wing},bank:0.,species:Species::Pigeon });
-        for bird in state.sky.birds().filter(|b| b.species != Species::Parrot).chain(pigeons) {
+        let gulls=state.gulls.figures().map(|f| living_horizon::birds::Bird { id:0,variant:0,position:f.position,previous:f.previous,yaw:f.yaw,span:f.size,wing:f.wing,bank:f.bank,species:Species::Gull });
+        for bird in state.sky.birds().filter(|b| b.species != Species::Parrot).chain(pigeons).chain(gulls) {
             let p = glam::DVec3::from_array(bird.previous)
                 .lerp(glam::DVec3::from_array(bird.position), alpha)
                 - camera;
             if p.length_squared() > living_horizon::bird_options().distance.powi(2) {
                 continue;
             }
-            let model = &models[match bird.species { Species::Starling=>0,Species::Goose=>1,Species::Raptor=>2,Species::Pigeon=>3,Species::Parrot=>unreachable!() }];
+            let model = &models[match bird.species { Species::Starling=>0,Species::Goose=>1,Species::Raptor=>2,Species::Pigeon=>3,Species::Gull=>4,Species::Parrot=>unreachable!() }];
             let model_scale=if bird.species==Species::Raptor {16./26.} else {1.};
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((-bird.yaw).to_radians())

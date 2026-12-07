@@ -8,6 +8,7 @@ pub enum Species {
     Raptor,
     Parrot,
     Pigeon,
+    Gull,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Bird {
@@ -89,6 +90,7 @@ pub struct Options {
     pub bats: bool,
     pub parrots: bool,
     pub pigeons: bool,
+    pub gulls: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -103,6 +105,7 @@ impl Default for Options {
             bats: true,
             parrots: true,
             pigeons: true,
+            gulls: true,
         }
     }
 }
@@ -168,7 +171,7 @@ impl Sky {
             }
             f.center[0] += f.velocity[0];
             f.center[2] += f.velocity[1];
-            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons } {
+            if f.age >= f.life || (raining && f.age > 200) || match f.species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls } {
                 let positions: Vec<_> = f
                     .birds
                     .iter()
@@ -276,7 +279,7 @@ impl Sky {
             let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
-                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons }
+                || match species { Species::Starling => !self.options.flocks, Species::Goose => !self.options.geese, Species::Raptor => !self.options.raptors, Species::Parrot => !self.options.parrots, Species::Pigeon => !self.options.pigeons, Species::Gull => !self.options.gulls }
                 || self
                     .flocks
                     .iter()
