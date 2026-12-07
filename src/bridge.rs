@@ -145,6 +145,8 @@ struct State {
     save_job: Option<std::thread::JoinHandle<std::io::Result<bool>>>,
     tick: u64,
     sky: living_horizon::birds::Sky,
+    bats: living_horizon::bats::Bats,
+    bat_mobs: HashMap<u64,Mob>,
     last_player_news: Option<u64>,
     path_retry: HashMap<[i32; 4], u64>,
     memories: Memories<[i32; 4], Picture>,
@@ -216,6 +218,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 world,
                 tick: 0,
                 sky: living_horizon::birds::Sky::new(seed as u64),
+                bats: living_horizon::bats::Bats::new(seed as u64),
+                bat_mobs: HashMap::new(),
                 last_player_news: None,
                 path_retry: HashMap::new(),
                 memories: Memories::new(2048),
@@ -250,6 +254,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
         state.tick += 1;
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
+            state.bats.clear();
+            state.bat_mobs.clear();
         } else if state.world.1 == "minecraft:overworld" {
             let options = living_horizon::bird_options();
             state.sky.configure(options);
@@ -265,7 +271,22 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 raining,
                 options.distance,
             );
-        }
+            let eye=game.player.as_ref().map_or(1.62,|p| f64::from(p.dimensions.eye_height));
+            state.bats.tick([viewer.x,viewer.y,viewer.z],eye,day<12000,options.distance,options.density,options.bats,|x,z,y|bat_ceiling(game,x,z,y));
+            if let Some(kind)=game.res.mob_types().get("minecraft:bat").cloned() {
+                let figures:Vec<_>=state.bats.bats().collect();
+                let live:HashSet<_>=figures.iter().map(|b|b.id).collect();
+                state.bat_mobs.retain(|id,_|live.contains(id));
+                for b in figures {
+                    let mob=state.bat_mobs.entry(b.id).or_insert_with(|| Mob::new_remote(u32::MAX,kind.clone(),horizon_core::geometry::Vec3::new(b.position[0],b.position[1],b.position[2]),b.yaw));
+                    mob.previous=horizon_core::geometry::Vec3::new(b.previous[0],b.previous[1],b.previous[2]);
+                    mob.position=horizon_core::geometry::Vec3::new(b.position[0],b.position[1],b.position[2]);
+                    mob.previous_yaw=mob.yaw; mob.yaw=b.yaw; mob.previous_body_yaw=mob.body_yaw; mob.body_yaw=b.yaw;
+                    mob.extra.flag=b.resting; mob.extra.model_scale=b.scale.max(0.001); mob.age=b.age;
+                    horizon_client::mobs::bat::setup_animation_states(mob);
+                }
+            } else { state.bat_mobs.clear(); }
+        } else { state.sky.clear(); state.bats.clear(); state.bat_mobs.clear(); }
         if state.tick % 100 == 0 {
             persist_offline(state, false);
         }
@@ -1875,6 +1896,23 @@ fn environment_swirl(game: &Game<'_>, player: &FarPlayer) -> Option<living_horiz
     if !game.world.is_loaded_at(x,y,z) { return None; }
     let water=game.fluid_height_of(x,y,z,Some(horizon_items::blocks::Fluid::Water)).map(|(h,_)|h);
     living_horizon::environment::swirl(fire,eye,y,water)
+}
+
+/// Loaded ceiling underside with two air blocks below, as used by the source bat roosts.
+fn bat_ceiling(game: &Game<'_>, x:f64, z:f64, near:f64) -> Option<[f64;3]> {
+    if !x.is_finite() || !z.is_finite() || !near.is_finite() { return None; }
+    let x=x.floor() as i32; let z=z.floor() as i32; let near=near.floor() as i32;
+    if !game.world.is_loaded_at(x,near,z) { return None; }
+    let top=game.rain_height(x,z).saturating_sub(2); let bottom=near.saturating_sub(15);
+    if top<bottom { return None; }
+    for y in (bottom..=top).rev() {
+        if !game.world.is_loaded_at(x,y,z) || !game.world.is_loaded_at(x,y-1,z) || !game.world.is_loaded_at(x,y+1,z) { continue; }
+        let at=game.world.block(x,y,z); let below=game.world.block(x,y-1,z); let above=game.world.block(x,y+1,z);
+        if game.res.facts().is_air(at) && game.res.facts().is_air(below) && game.res.facts().get(above).sturdy_full & 1 != 0 {
+            return Some([f64::from(x)+0.5,f64::from(y)+0.1,f64::from(z)+0.5]);
+        }
+    }
+    None
 }
 
 /// A solid roof or leaves within the source's 20-block shelter range.
@@ -3683,6 +3721,7 @@ pub(super) fn draw(
             .take(512)
             .map(|(_, mob, light)| (mob, light))
             .chain(mount_mobs.iter().map(|(_, mob, light)| (mob, *light)))
+            .chain(state.bat_mobs.values().filter(|mob| { let p=mob.position; (glam::DVec3::new(p.x,p.y,p.z)-camera).length_squared() <= living_horizon::bird_options().distance.powi(2) }).map(|mob|(mob,240)))
             .chain(players)
         {
             let start = out.len();

@@ -80,6 +80,7 @@ pub struct Options {
     pub flocks: bool,
     pub geese: bool,
     pub raptors: bool,
+    pub bats: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -91,6 +92,7 @@ impl Default for Options {
             flocks: true,
             geese: true,
             raptors: true,
+            bats: true,
         }
     }
 }
