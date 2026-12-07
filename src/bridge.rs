@@ -135,7 +135,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
         let state = state.as_mut().unwrap();
         update_shared(game, state);
         state.tick += 1;
-        if state.world.1 == "minecraft:overworld" {
+        if !living_horizon::sky_birds_enabled() {
+            state.sky.clear();
+        } else if state.world.1 == "minecraft:overworld" {
             let day = game.world.day_time.rem_euclid(24000);
             let raining = game.weather_levels(1.0).0 > 0.2;
             state.sky.tick(
@@ -1606,7 +1608,9 @@ pub(super) fn draw(
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        draw_birds(game, state, camera, alpha, out);
+        if living_horizon::sky_birds_enabled() {
+            draw_birds(game, state, camera, alpha, out);
+        }
         draw_boats(game, state, camera, alpha, active, out);
         draw_player_carts(game, state, camera, alpha, active, out);
         let live_names: HashSet<_> = game

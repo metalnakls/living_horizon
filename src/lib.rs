@@ -7,6 +7,7 @@ pub mod pages;
 pub mod paths;
 pub mod player_motion;
 pub mod protocol;
+pub mod setting_history;
 pub mod snapshot;
 
 use std::cell::{Cell, RefCell};
@@ -20,6 +21,7 @@ pub enum Report {
 thread_local! {
     static REPORTS: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
+    static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
 }
 
 /// The game's tick bridge drains reports on the same client thread on which
@@ -33,16 +35,38 @@ pub fn clear_reports() {
     ANNOUNCED.set(false);
 }
 
+pub fn sky_birds_enabled() -> bool {
+    SKY_BIRDS.get()
+}
+
 #[derive(Default)]
 struct LivingHorizon;
 
 #[mod_api::horizon_mod]
 impl mod_api::Hooks for LivingHorizon {
+    fn register(&self, registrar: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        let _ = registrar.register_setting(
+            mod_api::SettingSpec::toggle("sky_birds", "living_horizon.setting.sky_birds", true)
+                .tooltip("living_horizon.setting.sky_birds.tooltip"),
+        );
+    }
+    fn setting_changed(
+        &self,
+        host: &mut dyn mod_api::ClientHost,
+        _: &mut mod_api::SettingChangedEvent<'_>,
+    ) {
+        if let Some(value) = host.setting_bool("sky_birds") {
+            SKY_BIRDS.set(value);
+        }
+    }
     fn client_tick_post(
         &self,
         host: &mut dyn mod_api::ClientHost,
         _: &mut mod_api::ClientTickPostEvent,
     ) {
+        if let Some(value) = host.setting_bool("sky_birds") {
+            SKY_BIRDS.set(value);
+        }
         if ANNOUNCED.get() || host.local_player().is_none() {
             return;
         }

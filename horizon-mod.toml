@@ -51,3 +51,16 @@ id = "closing"
 kind = "HEAD"
 target = "horizon_client::game::saving::Game<'_>::begin_closing_save"
 helper = "src/mixins/close.rs"
+
+[[native.mixin]]
+id = "settings_history"
+kind = "OVERWRITE"
+fingerprint = "7acb1af6454797294f1e54cda43bdebace2aa101bccbaa40bef3a818e9ef3f3b"
+target = "horizon_client::game::native_hooks::base::Game<'_>::store_setting"
+helper = "src/mixins/settings_history.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "mod_id", ty = "&str", value = "mod_id" },
+  { name = "key", ty = "&str", value = "key" },
+  { name = "value", ty = "&str", value = "value" },
+]

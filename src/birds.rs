@@ -81,6 +81,9 @@ impl Sky {
             eye_height: 1.62,
         }
     }
+    pub fn clear(&mut self) {
+        self.flocks.clear();
+    }
     pub fn tick(
         &mut self,
         viewer: [f64; 3],
