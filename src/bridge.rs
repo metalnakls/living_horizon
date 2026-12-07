@@ -52,6 +52,27 @@ struct FarPlayer {
     reported_riding: bool,
 }
 
+#[derive(Clone)]
+struct SeenPlayer {
+    record: living_horizon::protocol::Player,
+    skin: Option<String>,
+    slim: bool,
+    cape: Option<String>,
+    equipment: horizon_items::equipment::Equipment,
+    textures: Option<horizon_client::skins::Textures>,
+    mount: Option<SeenMount>,
+}
+
+#[derive(Clone)]
+struct SeenMount {
+    kind: String,
+    position: [f64; 3],
+    yaw: f32,
+    uuid: Option<[i32; 4]>,
+    mob: Option<Mob>,
+    raw: Option<horizon_core::nbt::Tag>,
+}
+
 struct LongSurvey {
     owner: String,
     anchor: [f64; 3],
@@ -78,6 +99,7 @@ struct State {
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
     offline_book: living_horizon::offline_store::Book,
+    presence: living_horizon::presence::Presence<SeenPlayer>,
     offline_journal: Option<std::path::PathBuf>,
     offline_blocked: bool,
     offline_dirty: bool,
@@ -147,6 +169,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
                 offline_book: Default::default(),
+                presence: Default::default(),
                 offline_journal: journal_path(game, "livinghorizon:players").map(|p| p.with_file_name("players.lhjournal")),
                 offline_blocked: false,
                 offline_dirty: false,
@@ -161,6 +184,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         let state = state.as_mut().unwrap();
         update_shared(game, state);
+        observe_player_presence(game, state);
         if !living_horizon::offline_players_enabled() {
             state.offline_players.clear();
         } else if state.offline_players.is_empty() && !state.offline_book.visible().is_empty() {
@@ -512,6 +536,241 @@ fn restore(game: &Game<'_>, state: &mut State) {
     }
     state.memories.update(0, entries, |_| false);
     state.boat_memories.update(0, boats, |_| false);
+}
+
+/// Take the last visible direct mount; an unknown plugin seat is not guessed.
+fn observed_mount(game: &Game<'_>, rider: &Mob) -> Option<SeenMount> {
+    let id =
+        crate::game::remote::living_horizon_profiles::vehicle(game.remote.as_ref()?, rider.id)?;
+    let uuid = game.persist.uuids.get(&id).copied();
+    if let Some(boat) = game.boats.iter().find(|boat| boat.id == id) {
+        return Some(SeenMount {
+            kind: boat.entity_type(),
+            position: [boat.position.x, boat.position.y, boat.position.z],
+            yaw: boat.yaw,
+            uuid,
+            mob: None,
+            raw: None,
+        });
+    }
+    if let Some(cart) = game
+        .carts
+        .iter()
+        .find(|cart| cart.id == id && cart.kind.id() == "minecraft:minecart")
+    {
+        return Some(SeenMount {
+            kind: cart.kind.id().to_owned(),
+            position: [cart.position.x, cart.position.y, cart.position.z],
+            yaw: cart.yaw,
+            uuid,
+            mob: None,
+            raw: None,
+        });
+    }
+    let mob = game
+        .mobs
+        .iter()
+        .find(|mob| mob.id == id && mob.health > 0.0 && &*mob.kind.id != "minecraft:player")?;
+    Some(SeenMount {
+        kind: mob.kind.id.to_string(),
+        position: [mob.position.x, mob.position.y, mob.position.z],
+        yaw: mob.body_yaw,
+        uuid,
+        mob: Some(mob.clone()),
+        raw: game.persist.raw.get(&id).cloned(),
+    })
+}
+
+fn save_observed_mount(
+    game: &Game<'_>,
+    rider: &living_horizon::protocol::Player,
+    mount: &SeenMount,
+) -> Option<(living_horizon::protocol::Mount, Option<u128>)> {
+    if !mount.position.iter().all(|n| n.is_finite()) || !mount.yaw.is_finite() {
+        return None;
+    }
+    let seat = living_horizon::boats::seat_offset(rider.position, mount.position, mount.yaw);
+    if !seat.iter().all(|n| n.is_finite()) || seat.iter().any(|n| n.abs() > 16.0) {
+        return None;
+    }
+    let nbt = if let Some(mob) = &mount.mob {
+        let uuid = mount.uuid.unwrap_or([0; 4]);
+        let tag = horizon_client::entity_nbt::mob_to_nbt(
+            mob,
+            uuid,
+            mount.raw.as_ref(),
+            Some(game.pack.assets.registry),
+            |other| game.persist.uuid_of(other),
+        );
+        let text = horizon_world::snbt_text::to_snbt(&tag);
+        if text.len() > 65535 {
+            return None;
+        }
+        let (parsed, used) = horizon_core::nbt::parse_snbt(&text).ok()?;
+        if used != text.len()
+            || horizon_client::entity_nbt::mob_from_nbt_remote(
+                &parsed,
+                game.res.mob_types(),
+                u32::MAX - 1,
+                None,
+            )
+            .is_none()
+        {
+            return None;
+        }
+        text
+    } else {
+        "{}".to_owned()
+    };
+    let vehicle = mount.uuid.map(|words| {
+        words
+            .into_iter()
+            .fold(0u128, |n, word| (n << 32) | u128::from(word as u32))
+    });
+    Some((
+        living_horizon::protocol::Mount {
+            kind: mount.kind.clone(),
+            nbt,
+            seat,
+            yaw: mount.yaw,
+            rider_yaw: rider.yaw - mount.yaw,
+        },
+        vehicle,
+    ))
+}
+
+/// Encode only at logout, keeping item serialization off the per-tick path.
+fn observed_look(
+    game: &Game<'_>,
+    equipment: &horizon_items::equipment::Equipment,
+    textures: Option<&horizon_client::skins::Textures>,
+) -> Option<living_horizon::protocol::Look> {
+    let mut gear = Vec::with_capacity(6);
+    for slot in 0..6 {
+        let text = if let Some(stack) = equipment.get(slot) {
+            let tag = horizon_items::item_nbt::item_to_nbt_with_items(stack, game.res.items());
+            let restored = horizon_items::item_nbt::item_from_nbt_in(
+                &tag,
+                &game.res.items().component_defaults,
+            )?;
+            if !stack.matches_saved(&restored) {
+                return None;
+            }
+            horizon_world::snbt_text::to_snbt(&tag)
+        } else {
+            String::new()
+        };
+        if text.len() > 8000 {
+            return None;
+        }
+        gear.push(text);
+    }
+    Some(living_horizon::protocol::Look {
+        textures: textures.map(horizon_client::skins::pack),
+        signature: None,
+        gear,
+        mca: None,
+    })
+}
+
+/// A player-info removal is a logout; a disappearing entity alone may only have left range.
+fn observe_player_presence(game: &Game<'_>, state: &mut State) {
+    let Some(names) = game.remote_online_names() else {
+        return;
+    };
+    let own = game
+        .remote
+        .as_ref()
+        .map(|remote| remote.profile_name.as_str());
+    let observations = game
+        .mobs
+        .iter()
+        .filter_map(|mob| {
+            let name = game.remote_player_name(mob.id)?;
+            if own.is_some_and(|own| own.eq_ignore_ascii_case(name)) || mob.health <= 0.0 {
+                return None;
+            }
+            let p = mob.position;
+            if ![p.x, p.y, p.z].iter().all(|n| n.is_finite()) || !mob.yaw.is_finite() {
+                return None;
+            }
+            let textures = game.remote_player_uuid(mob.id).and_then(|id| {
+                crate::game::remote::living_horizon_profiles::textures(game.remote.as_ref()?, id)
+            });
+            let record = living_horizon::protocol::Player {
+                name: name.to_owned(),
+                position: [p.x, p.y, p.z],
+                yaw: mob.yaw,
+                dimension: state.world.1.clone(),
+                online: false,
+                riding: false,
+                vehicle: None,
+                mount: None,
+                look: None,
+                last_seen: 0,
+                test: false,
+                gliding: false,
+                pitch: 0.,
+            };
+            Some((
+                name.to_owned(),
+                SeenPlayer {
+                    record,
+                    skin: mob.skin.clone(),
+                    slim: mob.slim,
+                    cape: mob.cape.clone(),
+                    equipment: mob.extra.equipment.clone(),
+                    textures,
+                    mount: observed_mount(game, mob),
+                },
+            ))
+        })
+        .take(2048)
+        .collect::<Vec<_>>();
+    let (arrived, departed) = state.presence.update(names, observations);
+    for name in arrived {
+        state.offline_dirty |= state.offline_book.wake(&name);
+        state
+            .offline_players
+            .retain(|other, _| !other.eq_ignore_ascii_case(&name));
+    }
+    let mut visuals = Vec::new();
+    for mut seen in departed {
+        seen.record.look = observed_look(game, &seen.equipment, seen.textures.as_ref());
+        if let Some((mount, vehicle)) = seen
+            .mount
+            .as_ref()
+            .and_then(|mount| save_observed_mount(game, &seen.record, mount))
+        {
+            seen.record.riding = true;
+            seen.record.mount = Some(mount);
+            seen.record.vehicle = vehicle;
+        }
+        seen.record.last_seen = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        state.offline_dirty |= state.offline_book.observe(seen.record.clone());
+        visuals.push(seen);
+    }
+    if visuals.is_empty() {
+        return;
+    }
+    rebuild_offline(game, state);
+    // The local texture atlas and item stacks remain available during this session.
+    for seen in visuals {
+        if let Some((_, picture)) = state
+            .offline_players
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&seen.record.name))
+        {
+            picture.mob.skin = seen.skin;
+            picture.mob.slim = seen.slim;
+            picture.mob.cape = seen.cape;
+            picture.mob.extra.equipment = seen.equipment;
+        }
+    }
 }
 
 fn restore_offline(game: &Game<'_>, state: &mut State) {

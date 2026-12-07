@@ -289,12 +289,20 @@ impl Book {
                     p.last_seen = old.last_seen;
                 }
             }
+            // A real player always takes precedence over a same-name host test.
+            self.tests.remove(&key);
             // Refuse to evict a real memory when the bounded store is full.
             if self.real.len() < LIMIT || self.real.contains_key(&key) {
                 self.real.insert(key, p);
             }
         }
         before != self.saved()
+    }
+    /// Remember a locally observed logout without clearing host test figures.
+    pub fn observe(&mut self, player: Player) -> bool {
+        let mut current: Vec<_> = self.tests.values().cloned().collect();
+        current.push(player);
+        self.merge(current)
     }
     pub fn wake(&mut self, name: &str) -> bool {
         let key = name.to_ascii_lowercase();
@@ -333,6 +341,22 @@ mod tests {
             gliding: false,
             pitch: 0.,
         }
+    }
+    #[test]
+    fn locally_observed_logout_keeps_host_test_figures() {
+        let mut b = Book::default();
+        let mut fake = player();
+        fake.name = "Test".into();
+        fake.test = true;
+        b.merge(vec![fake]);
+        assert!(b.observe(player()));
+        assert_eq!(b.visible().len(), 2);
+        let mut same_name = player();
+        same_name.test = true;
+        let mut book = Book::default();
+        book.merge(vec![same_name]);
+        assert!(book.observe(player()));
+        assert_eq!(book.visible().len(), 1);
     }
     #[test]
     fn complete_lists_keep_real_players_and_remove_missing_host_tests() {

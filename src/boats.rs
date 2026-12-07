@@ -33,6 +33,18 @@ impl Kind {
             .find(|kind| kind.entity_id() == id)
     }
 }
+/// Record a rider's actual seat in mount-local coordinates, including either boat seat.
+pub fn seat_offset(rider: [f64; 3], mount: [f64; 3], yaw: f32) -> [f64; 3] {
+    let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+    let dx = rider[0] - mount[0];
+    let dz = rider[2] - mount[2];
+    [
+        dx * cos + dz * sin,
+        rider[1] - mount[1],
+        -dx * sin + dz * cos,
+    ]
+}
+
 /// Recover the mount position from a rider's feet and the mount-local seat offset.
 pub fn mount_position(rider: [f64; 3], seat: [f64; 3], yaw: f32) -> [f64; 3] {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
@@ -43,6 +55,19 @@ pub fn mount_position(rider: [f64; 3], seat: [f64; 3], yaw: f32) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_seats_round_trip_for_both_sides_and_headings() {
+        let mount = [12.5, 65.25, -9.5];
+        for yaw in [0., 37., 90., 180., -120.] {
+            for rider in [[12.2, 65.9, -9.4], [12.8, 65.9, -9.6]] {
+                let offset = seat_offset(rider, mount, yaw);
+                let restored = mount_position(rider, offset, yaw);
+                for axis in 0..3 {
+                    assert!((restored[axis] - mount[axis]).abs() < 1e-10);
+                }
+            }
+        }
+    }
     #[test]
     fn mount_position_uses_the_rotated_seat() {
         assert_eq!(

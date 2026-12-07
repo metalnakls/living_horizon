@@ -8,6 +8,7 @@ pub mod offline_store;
 pub mod pages;
 pub mod paths;
 pub mod player_motion;
+pub mod presence;
 pub mod protocol;
 pub mod resting;
 pub mod setting_history;

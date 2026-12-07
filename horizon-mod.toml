@@ -18,6 +18,12 @@ file = "crates/horizon-client/src/game.rs"
 name = "living_horizon_bridge"
 source = "src/bridge.rs"
 
+[[native.module]]
+id = "player_profiles"
+file = "crates/horizon-client/src/game/network/remote/mod.rs"
+name = "living_horizon_profiles"
+source = "src/profile_access.rs"
+
 [[native.mixin]]
 id = "observe"
 kind = "HEAD"
