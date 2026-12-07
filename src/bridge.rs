@@ -14,6 +14,7 @@ struct Picture {
     anchor_head: f32,
     anchor_pitch: f32,
     nbt: Option<Vec<u8>>,
+    seen_at_ms: u64,
 }
 
 #[derive(Clone)]
@@ -583,6 +584,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         state.path_retry.retain(|_, until| *until > state.tick);
         let mut budget = 2;
+        let seen_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d|u64::try_from(d.as_millis()).ok()).unwrap_or(0);
         let observations: Vec<_> = game
             .mobs
             .iter()
@@ -650,6 +652,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                         anchor_head: mob.head_yaw,
                         anchor_pitch: mob.head_pitch,
                         nbt,
+                        seen_at_ms,
                     },
                 ))
             })
@@ -1328,6 +1331,7 @@ fn restore(game: &Game<'_>, state: &mut State) {
                 anchor_head: saved.head_yaw,
                 anchor_pitch: saved.head_pitch,
                 nbt: saved.nbt,
+                seen_at_ms: saved.seen_at_ms,
             },
         ));
     }
@@ -1734,6 +1738,7 @@ fn persist(state: &mut State, wait: bool) {
                 ground: picture.plan.as_ref().map(|plan| plan.ground().clone()),
                 passenger: mob.extra.passenger,
                 nbt: picture.nbt.clone(),
+                seen_at_ms: picture.seen_at_ms,
             }
         })
         .collect();
@@ -1756,6 +1761,7 @@ fn persist(state: &mut State, wait: bool) {
                 ground: None,
                 passenger: false,
                 nbt: None,
+                seen_at_ms: 0,
             }),
     );
     if saved.is_empty() && !state.had_revision {
@@ -2137,6 +2143,7 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                     light: 240,
                     plan,
                     nbt: previous.and_then(|p| p.nbt.clone()),
+                    seen_at_ms: previous.map_or(0,|p|p.seen_at_ms),
                 },
             );
         }

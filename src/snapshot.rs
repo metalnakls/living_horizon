@@ -1,6 +1,7 @@
 //! Stable, bounded on-disk representation of visual mob memories.
 use crate::paths::Ground;
-const MAGIC: &[u8; 4] = b"LHM3";
+const MAGIC: &[u8; 4] = b"LHM4";
+const V3_MAGIC: &[u8; 4] = b"LHM3";
 const V2_MAGIC: &[u8; 4] = b"LHM2";
 const LEGACY_MAGIC: &[u8; 4] = b"LHM1";
 const MAX_NBT: usize = 262_144;
@@ -21,6 +22,8 @@ pub struct SavedMob {
     pub ground: Option<Ground>,
     pub passenger: bool,
     pub nbt: Option<Vec<u8>>,
+    /// Unix milliseconds when last observed; zero means unknown in older snapshots.
+    pub seen_at_ms: u64,
 }
 fn push_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_be_bytes());
@@ -62,7 +65,8 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
             + 1
             + 4
             + if m.ground.is_some() { 24 + 289 } else { 0 }
-            + nbt_len;
+            + nbt_len
+            + 8;
         if out.len().saturating_add(entry_len) > crate::journal::MAX_RECORD {
             return None;
         }
@@ -110,6 +114,7 @@ pub fn encode(mobs: &mut [SavedMob]) -> Option<Vec<u8>> {
         let nbt = m.nbt.as_deref().unwrap_or(&[]);
         out.extend_from_slice(&(nbt.len() as u32).to_be_bytes());
         out.extend_from_slice(nbt);
+        out.extend_from_slice(&m.seen_at_ms.to_be_bytes());
     }
     Some(out)
 }
@@ -143,7 +148,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
     }
     let mut r = Reader { rest: data };
     let version = r.take(4)?;
-    if version != MAGIC && version != V2_MAGIC && version != LEGACY_MAGIC {
+    if version != MAGIC && version != V3_MAGIC && version != V2_MAGIC && version != LEGACY_MAGIC {
         return None;
     }
     let count = u16::from_be_bytes(r.n()?) as usize;
@@ -197,7 +202,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
             }
             _ => return None,
         };
-        let nbt = if version == MAGIC {
+        let nbt = if version == MAGIC || version == V3_MAGIC {
             let len = u32::from_be_bytes(r.n()?) as usize;
             if len > MAX_NBT {
                 return None;
@@ -210,6 +215,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
         } else {
             None
         };
+        let seen_at_ms = if version == MAGIC {u64::from_be_bytes(r.n()?)} else {0};
         mobs.push(SavedMob {
             id,
             kind,
@@ -225,6 +231,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<SavedMob>> {
             ground,
             passenger,
             nbt,
+            seen_at_ms,
         });
     }
     if !r.rest.is_empty() {
@@ -250,6 +257,7 @@ mod tests {
             light: 240,
             passenger: true,
             nbt: Some(vec![10, 0, 0]),
+            seen_at_ms: 1_700_000_123_456,
             ground: Some(Ground {
                 origin: [1.5, 64., 2.5],
                 heights: [64.; 289],
@@ -266,6 +274,7 @@ mod tests {
         assert_eq!(m.kind, "minecraft:cow");
         assert_eq!(m.age, -24000);
         assert!(m.passenger);
+        assert_eq!(m.seen_at_ms, 1_700_000_123_456);
         assert_eq!(m.nbt.as_deref(), Some(&[10, 0, 0][..]));
         assert_eq!(m.ground.as_ref().unwrap().heights[0], 64.);
     }
@@ -293,8 +302,15 @@ mod tests {
     #[test]
     fn legacy_snapshots_remain_readable() {
         let mut m = [mob()];
+        let mut v3 = encode(&mut m).unwrap();
+        v3[..4].copy_from_slice(V3_MAGIC);
+        v3.truncate(v3.len() - 8);
+        let restored = decode(&v3).unwrap();
+        assert_eq!(restored[0].seen_at_ms, 0);
+        assert_eq!(restored[0].nbt.as_deref(), Some(&[10, 0, 0][..]));
         m[0].nbt = None;
         let mut v2 = encode(&mut m).unwrap();
+        v2.truncate(v2.len() - 8);
         v2[..4].copy_from_slice(V2_MAGIC);
         v2.truncate(v2.len() - 4);
         let decoded = decode(&v2).unwrap();
