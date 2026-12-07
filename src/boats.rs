@@ -33,9 +33,27 @@ impl Kind {
             .find(|kind| kind.entity_id() == id)
     }
 }
+/// Recover the mount position from a rider's feet and the mount-local seat offset.
+pub fn mount_position(rider: [f64; 3], seat: [f64; 3], yaw: f32) -> [f64; 3] {
+    let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+    let x = seat[0] * cos - seat[2] * sin;
+    let z = seat[2] * cos + seat[0] * sin;
+    [rider[0] - x, rider[1] - seat[1], rider[2] - z]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mount_position_uses_the_rotated_seat() {
+        assert_eq!(
+            mount_position([10., 20., 30.], [1., 2., 3.], 0.),
+            [9., 18., 27.]
+        );
+        let p = mount_position([10., 20., 30.], [1., 2., 3.], 90.);
+        assert!((p[0] - 13.).abs() < 1e-10);
+        assert!((p[1] - 18.).abs() < 1e-10);
+        assert!((p[2] - 29.).abs() < 1e-10);
+    }
     #[test]
     fn wire_numbers_and_saved_ids_are_stable() {
         assert_eq!(

@@ -25,11 +25,21 @@ struct BoatPicture {
 }
 
 #[derive(Clone)]
+struct PlayerBoat {
+    kind: living_horizon::boats::Kind,
+    vehicle: Option<[i32; 4]>,
+    seat: [f64; 3],
+    yaw: f32,
+    rider_yaw: f32,
+}
+
+#[derive(Clone)]
 struct FarPlayer {
     mob: Mob,
     light: u32,
     motion: living_horizon::player_motion::Motion,
     textures: Option<horizon_client::skins::Textures>,
+    boat: Option<PlayerBoat>,
 }
 
 struct State {
@@ -859,8 +869,24 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 light: 240,
                 motion,
                 textures: None,
+                boat: None,
             }
         });
+        if !player.riding {
+            picture.boat = None;
+        } else if let Some(mount) = &player.mount {
+            picture.boat =
+                living_horizon::boats::Kind::from_entity_id(&mount.kind).map(|kind| PlayerBoat {
+                    kind,
+                    vehicle: player.vehicle.map(uuid_words),
+                    seat: mount.seat,
+                    yaw: mount.yaw,
+                    rider_yaw: mount.rider_yaw,
+                });
+        } else if let Some(boat) = &mut picture.boat {
+            boat.vehicle = player.vehicle.map(uuid_words).or(boat.vehicle);
+        }
+        picture.mob.extra.passenger = player.riding;
         if let Some(look) = &player.look {
             // Living Horizon sends MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD.
             for slot in 0..6 {
@@ -957,7 +983,10 @@ fn animate_player(player: &mut FarPlayer) {
     mob.extra.previous_velocity = mob.velocity;
     mob.velocity = horizon_core::geometry::Vec3::new(x - px, y - py, z - pz);
     mob.previous_body_yaw = mob.body_yaw;
-    mob.body_yaw = player.motion.body_yaw;
+    mob.body_yaw = player
+        .boat
+        .as_ref()
+        .map_or(player.motion.body_yaw, |boat| boat.yaw + boat.rider_yaw);
     mob.previous_yaw = mob.yaw;
     mob.yaw = player.motion.head_yaw;
     mob.previous_head_yaw = mob.head_yaw;
@@ -986,14 +1015,58 @@ fn draw_boats(
         .iter()
         .filter_map(|b| game.persist.uuids.get(&b.id).copied())
         .collect();
+    let live_names: HashSet<_> = game
+        .mobs
+        .iter()
+        .filter_map(|m| game.remote_player_name(m.id))
+        .collect();
+    let players = state
+        .online_players
+        .iter()
+        .chain(
+            state
+                .offline_players
+                .iter()
+                .filter(|(name, _)| !state.online_players.contains_key(*name)),
+        )
+        .filter(|(name, _)| active && !live_names.contains(name.as_str()));
+    let mut player_boats = Vec::new();
+    let mut claimed = HashSet::new();
+    for (_, player) in players {
+        let Some(boat) = &player.boat else { continue };
+        if boat
+            .vehicle
+            .is_some_and(|id| live.contains(&id) || !claimed.insert(id))
+        {
+            continue;
+        }
+        let p = player.motion.previous;
+        let q = player.motion.position;
+        let rider = std::array::from_fn(|i| p[i] + (q[i] - p[i]) * alpha);
+        let position = living_horizon::boats::mount_position(rider, boat.seat, boat.yaw);
+        let distance = (glam::DVec3::from_array(position) - camera).length_squared();
+        if distance <= 4000.0 * 4000.0 {
+            player_boats.push((
+                distance,
+                BoatPicture {
+                    kind: boat.kind,
+                    position,
+                    yaw: boat.yaw,
+                    light: player.light,
+                    underwater: false,
+                },
+            ));
+        }
+    }
     let mut hidden = live.clone();
+    hidden.extend(claimed.iter().copied());
     if active {
         hidden.extend(state.shared_boats.keys().copied());
     }
     let shared = state
         .shared_boats
         .iter()
-        .filter(|(id, _)| active && !live.contains(*id))
+        .filter(|(id, _)| active && !live.contains(*id) && !claimed.contains(*id))
         .map(|(_, p)| p);
     let mut pictures: Vec<(f64, BoatPicture)> = shared
         .chain(state.boat_memories.distant(&hidden))
@@ -1002,6 +1075,7 @@ fn draw_boats(
             (d <= 4000.0 * 4000.0).then_some((d, p.clone()))
         })
         .collect();
+    pictures.extend(player_boats);
     // The vanilla boat renderer stops at its entity-distance cutoff, even while tracked.
     let range = (1.375 + 0.5625 + 1.375) / 3.0 * 64.0 * game.view_scale();
     for boat in &game.boats {
