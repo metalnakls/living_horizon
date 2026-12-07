@@ -80,3 +80,14 @@ bindings = [
   { name = "game", ty = "&Game<'_>", value = "self" },
   { name = "button", ty = "winit::event::MouseButton", value = "button" },
 ]
+
+[[native.mixin]]
+id = "fishing_line"
+kind = "HEAD"
+target = "horizon_client::game::native_visuals::Game<'_>::native_frame_visuals"
+helper = "src/mixins/fishing_line.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "alpha", ty = "f64", value = "alpha" },
+  { name = "lines", ty = "&mut Vec<horizon_client::gizmos::Line>", value = "&mut *lines" },
+]

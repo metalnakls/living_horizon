@@ -174,6 +174,8 @@ pub struct BedJourney {
 #[derive(Clone)]
 pub struct Resting {
     pub anchor: [f64; 3],
+    pub fish_request: bool,
+    pub fish_retry: u64,
     pub warm: Option<WarmJourney>,
     pub warm_request: bool,
     pub warm_retry: u64,
@@ -192,6 +194,8 @@ impl Resting {
     pub fn new(anchor: [f64; 3]) -> Self {
         Self {
             anchor,
+            fish_request: false,
+            fish_retry: 0,
             warm: None,
             warm_request: false,
             warm_retry: 0,
@@ -212,6 +216,8 @@ impl Resting {
         let changed = (0..3).any(|i| (anchor[i] - self.anchor[i]).abs() > 0.01);
         if changed {
             self.anchor = anchor;
+            self.fish_request = false;
+            self.fish_retry = 0;
             self.warm = None;
             self.warm_request = false;
             self.warm_retry = 0;

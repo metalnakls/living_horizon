@@ -1,3 +1,4 @@
+pub mod fishing;
 pub mod aim;
 pub mod birds;
 pub mod boats;

@@ -53,6 +53,22 @@ struct FarPlayer {
     guard: Option<Guard>,
     strike: Option<Strike>,
     gaze: Option<([f64; 3], u64)>,
+    fishing: Option<Fishing>,
+}
+
+enum FishEffect { Splash([f64; 3], u32), Wake([f64; 3]) }
+
+#[derive(Clone)]
+struct Fishing {
+    spot: [i32; 3],
+    water: [f64; 3],
+    side: [i32; 2],
+    route: Vec<[f64; 3]>,
+    cursor: usize,
+    until: u64,
+    bite: i32,
+    cast: bool,
+    held: Option<horizon_items::items::ItemStack>,
 }
 
 #[derive(Clone)]
@@ -103,6 +119,8 @@ struct LongSurvey {
     seeking_cover: bool,
     seeking_warm: bool,
     hearths: Vec<([i32; 3], [i32; 3])>,
+    seeking_fish: bool,
+    shores: Vec<([i32; 3], [i32; 2], [f64; 3])>,
 }
 
 struct State {
@@ -281,11 +299,13 @@ pub(super) fn observe(game: &mut Game<'_>) {
             .filter_map(|p| p.resting.as_ref()?.bed.as_ref().map(|b| b.head)).collect();
         let mut warm_claimed: HashSet<[i32; 3]> = state.offline_players.values()
             .filter_map(|p| p.resting.as_ref()?.warm.as_ref().map(|w| w.spot)).collect();
+        let mut fish_claimed: Vec<[i32; 3]> = state.offline_players.values().filter_map(|p| p.fishing.as_ref().map(|f| f.spot)).collect();
         let gazed = gaze_target(game, state);
+        let mut fish_effects = Vec::new();
         for (name, player) in &mut state.offline_players {
             let phase = name.bytes().fold(0u64, |n,b| n.wrapping_mul(31).wrapping_add(u64::from(b))) % 5;
             let scan = guard_scan.contains(name) && (count > 32 || (state.tick + phase) % 5 == 0);
-            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed, &mut warm_claimed,
+            tick_resting(game, name, player, state.tick, scan, &mut resting_budget, &mut claimed, &mut warm_claimed, &mut fish_claimed, &mut fish_effects,
                 &mut state.survey_queue, &mut state.survey_job);
             animate_player(player);
             let watched = gazed.as_ref().is_some_and(|(target, _)| target == name);
@@ -302,6 +322,16 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 player.mob.extra.crouching = false;
             }
             resolve_skin(game, name, player);
+        }
+        for effect in fish_effects {
+            use horizon_client::particles::{ParticleOptions, ParticleType};
+            match effect {
+                FishEffect::Splash(at,count) => {
+                    game.particles.send_particles(&ParticleOptions::simple(ParticleType::Splash), [at[0],at[1]+0.1,at[2]], [0.2,0.,0.2], 0.05, count);
+                    game.particles.add(&ParticleOptions::simple(ParticleType::Bubble), [at[0],at[1]+0.05,at[2]], [0.,0.05,0.]);
+                }
+                FishEffect::Wake(at) => game.particles.add(&ParticleOptions::simple(ParticleType::Fishing), at, [0.,0.,0.]),
+            }
         }
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
@@ -1517,6 +1547,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 guard: None,
                 strike: None,
                 gaze: None,
+                fishing: None,
             }
         });
         picture.reported_riding = player.riding;
@@ -1536,6 +1567,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             picture.mob.extra.ints[1] = 0;
             true
         };
+        if changed || player.riding { release_fishing(&mut picture); }
         if !player.riding {
             picture.mount = None;
         } else if let Some(mount) = &player.mount {
@@ -1601,6 +1633,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                     });
                 if slot < 2 && picture.guard.is_some() {
                     picture.guard.as_mut().unwrap().held[slot] = item;
+                } else if slot == 0 && picture.fishing.is_some() {
+                    picture.fishing.as_mut().unwrap().held = item;
                 } else if slot == 1 && picture.strike.is_some() {
                     picture.strike.as_mut().unwrap().held_off = item;
                 } else {
@@ -1714,6 +1748,22 @@ fn safe_resting_step(game: &Game<'_>, mob: &Mob, next: [f64; 3]) -> bool {
         width,
         height,
     )
+}
+
+fn shore_at(game: &Game<'_>, spot: [i32; 3], side: [i32; 2]) -> Option<[f64; 3]> {
+    living_horizon::fishing::shore(spot, side, |at| {
+        let above = [at[0], at[1].saturating_add(1), at[2]];
+        game.world.is_loaded_at(at[0],at[1],at[2]) && game.world.is_loaded_at(above[0],above[1],above[2])
+            && game.res.facts().get(game.world.block(at[0],at[1],at[2])).fluid == horizon_items::blocks::Fluid::Water
+            && game.res.facts().is_air(game.world.block(above[0],above[1],above[2]))
+    })
+}
+
+fn release_fishing(player: &mut FarPlayer) {
+    if let Some(fish) = player.fishing.take() {
+        if let Some(guard) = &mut player.guard { guard.held[0] = fish.held; }
+        else { player.mob.extra.set_slot_stack(0, fish.held); }
+    }
 }
 
 /// A solid roof or leaves within the source's 20-block shelter range.
@@ -2170,12 +2220,12 @@ fn tick_resting(
     budget: &mut usize,
     claimed: &mut HashSet<[i32; 3]>,
     warm_claimed: &mut HashSet<[i32; 3]>,
+    fish_claimed: &mut Vec<[i32; 3]>,
+    fish_effects: &mut Vec<FishEffect>,
     survey_queue: &mut living_horizon::survey::Queue,
     survey_job: &mut Option<LongSurvey>,
 ) {
-    let Some(resting) = &mut player.resting else {
-        return;
-    };
+    let Some(resting) = &mut player.resting else { return; };
     let enabled = living_horizon::offline_life_enabled();
     let anchor = resting.anchor;
     let mut current = player.motion.position;
@@ -2196,6 +2246,11 @@ fn tick_resting(
     if !enabled || !loaded || player.reported_riding || !sheltering { resting.shelter = None; }
     if sheltering && wet { resting.visit = None; }
     if !enabled || !loaded || player.reported_riding || night || sheltering {
+        if let Some(fish) = player.fishing.take() {
+            fish_claimed.retain(|spot| *spot != fish.spot);
+            if let Some(guard) = &mut player.guard { guard.held[0] = fish.held; } else { player.mob.extra.set_slot_stack(0, fish.held); }
+        }
+        resting.fish_request = false;
         if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
         resting.warm_request = false;
     }
@@ -2279,6 +2334,8 @@ fn tick_resting(
         resting.shelter = None;
         if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
         resting.warm_request = false;
+        if let Some(fish) = player.fishing.take() { fish_claimed.retain(|s| *s != fish.spot); if let Some(g) = &mut player.guard { g.held[0] = fish.held; } else { player.mob.extra.set_slot_stack(0, fish.held); } }
+        resting.fish_request = false;
         return;
     }
     if let Some(strike) = &player.strike {
@@ -2301,6 +2358,8 @@ fn tick_resting(
             resting.shelter = None;
             if let Some(warm) = resting.warm.take() { warm_claimed.remove(&warm.spot); }
             resting.warm_request = false;
+            if let Some(fish) = player.fishing.take() { fish_claimed.retain(|s| *s != fish.spot); player.mob.extra.set_slot_stack(0, fish.held); }
+            resting.fish_request = false;
             let yaw = (-(from[0] - current[0]))
                 .atan2(from[2] - current[2])
                 .to_degrees() as f32;
@@ -2317,11 +2376,13 @@ fn tick_resting(
                 || job.night != night
                 || job.seeking_cover != sheltering
                 || job.seeking_warm != (resting.warm_request && evening && !sheltering)
+                || job.seeking_fish != (resting.fish_request && !night && !sheltering && !resting.warm_request)
                 || job.radius != living_horizon::offline_roam()
         }) || resting.bed.is_some()
             || resting.visit.is_some()
             || resting.shelter.is_some()
-            || resting.warm.is_some();
+            || resting.warm.is_some()
+            || player.fishing.is_some();
         if invalid {
             *survey_job = None;
             survey_queue.finish(name);
@@ -2341,6 +2402,8 @@ fn tick_resting(
                     seeking_cover: sheltering,
                     seeking_warm: resting.warm_request && evening && !sheltering,
                     hearths: Vec::new(),
+                    seeking_fish: resting.fish_request && !night && !sheltering && !resting.warm_request,
+                    shores: Vec::new(),
                 });
             }
             if let Some(job) = survey_job.as_mut() {
@@ -2362,6 +2425,16 @@ fn tick_resting(
                                     if game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name) {
                                         job.hearths.push((spot,at)); break;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if job.seeking_fish && job.shores.len() < 4096 {
+                        if let Some(y) = height {
+                            let spot = [x, y.floor() as i32, z];
+                            if living_horizon::fishing::available(spot, fish_claimed) {
+                                for side in [[1,0],[-1,0],[0,1],[0,-1]] {
+                                    if let Some(water) = shore_at(game, spot, side) { job.shores.push((spot,side,water)); }
                                 }
                             }
                         }
@@ -2403,7 +2476,7 @@ fn tick_resting(
                             }
                         })
                         .collect();
-                    let normal = if night || (!job.seeking_cover && !job.seeking_warm) { job.ground.route_to_any(current, &targets) } else { None };
+                    let normal = if night || (!job.seeking_cover && !job.seeking_warm && !job.seeking_fish) { job.ground.route_to_any(current, &targets) } else { None };
                     if let Some((index, route)) = normal {
                         let target = targets[index];
                         if night {
@@ -2432,6 +2505,15 @@ fn tick_resting(
                                 until: 0,
                             });
                         }
+                    }
+                    if job.seeking_fish && resting.bed.is_none() && resting.visit.is_none() {
+                        let shores: Vec<_> = job.shores.iter().copied().filter(|(spot,side,_)| living_horizon::fishing::available(*spot, fish_claimed) && shore_at(game,*spot,*side).is_some()).collect();
+                        let spots: Vec<_> = shores.iter().map(|(spot,_,_)| *spot).collect();
+                        if let Some((index,route)) = job.ground.route_to_any_cell(current, &spots) {
+                            let (spot, side, water) = shores[index]; fish_claimed.push(spot);
+                            player.fishing = Some(Fishing { spot, side, water, route, cursor: 0, until: 0, bite: 0, cast: false, held: player.mob.extra.slot_stack(0).cloned() });
+                        }
+                        resting.fish_request = false;
                     }
                     if job.seeking_warm && resting.bed.is_none() && resting.visit.is_none() {
                         let hearths: Vec<_> = job.hearths.iter().copied().filter(|(spot,at)| !warm_claimed.contains(spot) && game.world.is_loaded_at(at[0],at[1],at[2]) && living_horizon::resting::hearth(&game.res.facts().get(game.world.block(at[0],at[1],at[2])).name)).collect();
@@ -2552,6 +2634,37 @@ fn tick_resting(
     }
     let id = uuid_words(horizon_protocol::crypto::offline_uuid(name));
     let seed = ((id[0] as u32 as u64) << 32) | id[3] as u32 as u64;
+    if let Some(fish) = &mut player.fishing {
+        if shore_at(game,fish.spot,fish.side).is_none() {
+            fish_claimed.retain(|s| *s != fish.spot);
+            let held = fish.held.clone(); player.fishing = None; player.mob.extra.set_slot_stack(0,held);
+        } else {
+            player.mob.extra.passenger = false;
+            while fish.cursor < fish.route.len() {
+                let target = fish.route[fish.cursor]; let dx = target[0]-current[0]; let dz = target[2]-current[2]; let dist = dx.hypot(dz);
+                if dist < 0.02 { fish.cursor += 1; continue; }
+                let amount = dist.min(0.11); let next = [current[0]+dx/dist*amount,target[1],current[2]+dz/dist*amount];
+                if within_roam(next,anchor) && safe_resting_step(game,&player.mob,next) { player.motion.local_step(next,(-dx).atan2(dz).to_degrees() as f32); }
+                else { fish_claimed.retain(|s| *s != fish.spot); let held=fish.held.clone(); player.fishing=None; player.mob.extra.set_slot_stack(0,held); }
+                return;
+            }
+            if fish.until == 0 { fish.until=tick.saturating_add(900+seed%900); fish.bite=10+(seed%30) as i32; player.mob.extra.set_slot_stack(0,Some(horizon_items::items::ItemStack::new("minecraft:fishing_rod",1))); }
+            if tick >= fish.until { fish_claimed.retain(|s| *s != fish.spot); let held=fish.held.clone(); player.fishing=None; player.mob.extra.set_slot_stack(0,held); return; }
+            fish.bite -= 1;
+            let effects_near = game.player.as_ref().is_some_and(|viewer| {
+                let dx=viewer.position.x-current[0]; let dz=viewer.position.z-current[2]; dx*dx+dz*dz < 48.*48.
+            }) && fish_effects.len() < 128;
+            if !fish.cast && fish.bite <= 0 {
+                fish.cast=true; fish.bite=100+((seed^tick)%400) as i32;
+                if effects_near { fish_effects.push(FishEffect::Splash(fish.water,6)); }
+            } else if fish.cast && fish.bite <= -12 { fish.cast=false; fish.bite=30+((seed^tick)%60) as i32; }
+            else if fish.cast && effects_near {
+                if fish.bite == 0 { fish_effects.push(FishEffect::Splash(fish.water,10)); }
+                else if let Some(at) = living_horizon::fishing::wake(fish.water,fish.bite,name) { fish_effects.push(FishEffect::Wake(at)); }
+            }
+            let dx=fish.water[0]-current[0]; let dz=fish.water[2]-current[2]; player.motion.local_step(current,(-dx).atan2(dz).to_degrees() as f32); return;
+        }
+    }
     if let Some(warm) = &mut resting.warm {
         let [x,y,z] = warm.hearth;
         if !game.world.is_loaded_at(x,y,z) || !living_horizon::resting::hearth(&game.res.facts().get(game.world.block(x,y,z)).name) {
@@ -2578,7 +2691,12 @@ fn tick_resting(
         roll ^= roll >> 30; roll = roll.wrapping_mul(0xbf58476d1ce4e5b9); roll ^= roll >> 27; roll = roll.wrapping_mul(0x94d049bb133111eb); roll ^= roll >> 31;
         if roll % 100 < 60 { resting.warm_request = true; survey_queue.request(name); }
     }
-    if !resting.warm_request && resting.visit.is_none() && tick >= resting.visit_retry {
+    if !evening && !sheltering && resting.visit.is_none() && !resting.fish_request && tick >= resting.fish_retry {
+        resting.fish_retry = tick.saturating_add(200);
+        let mut roll = seed ^ tick.wrapping_mul(0x9e3779b97f4a7c15); roll ^= roll >> 30; roll=roll.wrapping_mul(0xbf58476d1ce4e5b9); roll ^= roll >> 27; roll=roll.wrapping_mul(0x94d049bb133111eb); roll ^= roll >> 31;
+        if roll % 100 < 10 { resting.fish_request=true; survey_queue.request(name); }
+    }
+    if !resting.fish_request && !resting.warm_request && resting.visit.is_none() && tick >= resting.visit_retry {
         // The source chooses looking at a workstation in nine of one hundred idle rolls.
         resting.visit_retry = tick.saturating_add(160);
         let mut roll = seed ^ tick.wrapping_mul(0x9e3779b97f4a7c15);
@@ -3186,6 +3304,32 @@ fn draw_birds(
     });
 }
 
+fn fish_hook(player: &FarPlayer, tick: u64, alpha: f64) -> Option<glam::DVec3> {
+    let fish = player.fishing.as_ref()?;
+    if !fish.cast || fish.until == 0 { return None; }
+    let y0 = living_horizon::fishing::bobber_y(fish.water[1],tick.saturating_sub(1),fish.bite+1);
+    let y1 = living_horizon::fishing::bobber_y(fish.water[1],tick,fish.bite);
+    Some(glam::DVec3::new(fish.water[0], y0+(y1-y0)*alpha, fish.water[2]))
+}
+
+pub(super) fn fish_lines(game: &Game<'_>, alpha: f64, lines: &mut Vec<horizon_client::gizmos::Line>) {
+    STATE.with(|state| {
+        let state = state.borrow(); let Some(state) = state.as_ref() else { return };
+        let Some((eye,_)) = game.aim() else { return };
+        let active = state.last_player_news.is_some_and(|last| state.tick.saturating_sub(last) < 60);
+        for player in selected_players(game,state,glam::DVec3::from_array(eye),active) {
+            let Some(hook) = fish_hook(player,state.tick,alpha) else { continue };
+            let prev=glam::DVec3::from_array(player.motion.previous); let curr=glam::DVec3::from_array(player.motion.position);
+            let feet=prev.lerp(curr,alpha);
+            let yaw=(player.mob.previous_body_yaw + (player.mob.body_yaw-player.mob.previous_body_yaw)*alpha as f32).to_radians() as f64;
+            let (sin,cos)=yaw.sin_cos(); let hand=feet+glam::DVec3::new(-cos*0.35-sin*0.8,1.17,-sin*0.35+cos*0.8);
+            let offset=hand-(hook+glam::DVec3::new(0.,0.25,0.));
+            let point=|a:f64| hook+glam::DVec3::new(offset.x*a,offset.y*(a*a+a)*0.5+0.25,offset.z*a);
+            lines.extend((0..16).map(|i| horizon_client::gizmos::Line { start:point(i as f64/16.).to_array(),end:point((i+1) as f64/16.).to_array(),color:0xff00_0000,width:1.0 }));
+        }
+    });
+}
+
 pub(super) fn draw(
     game: &Game<'_>,
     camera: glam::DVec3,
@@ -3206,6 +3350,19 @@ pub(super) fn draw(
             .last_player_news
             .is_some_and(|last| state.tick.saturating_sub(last) < 60);
         let players = selected_players(game, state, camera, active);
+        if let Some(sprite) = atlas.sprites.get("entity/fishing/fishing_hook").copied() {
+            let forward = glam::DVec3::from_array(crate::game::view_vector(game.yaw,game.pitch));
+            let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
+            let up = right.cross(forward).normalize_or_zero();
+            let uv = [[sprite.u0,sprite.v1],[sprite.u1,sprite.v1],[sprite.u1,sprite.v0],[sprite.u0,sprite.v0]];
+            for &player in &players {
+                let Some(p) = fish_hook(player,state.tick,alpha) else { continue };
+                let light=game.world.light(p.x.floor() as i32,p.y.floor() as i32,p.z.floor() as i32);
+                let packed=(u32::from(light>>4)*16)|((u32::from(light&15)*16)<<8);
+                let corners=[p-right*0.25-up*0.25,p+right*0.25-up*0.25,p+right*0.25+up*0.25,p-right*0.25+up*0.25];
+                for (v,uv) in corners.iter().zip(uv) { out.push(horizon_client::mesher::Vertex { normal:[0;4],pos:(*v-camera).as_vec3().to_array(),uv,layer:0,color:0xffff_ffff,light:packed,glint_uv:[0.,0.] }); }
+            }
+        }
         let mut mount_mobs = Vec::new();
         let mut claimed = HashSet::new();
         for &player in &players {
