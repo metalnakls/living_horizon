@@ -2,7 +2,7 @@
 use crate::game::Game;
 use horizon_client::mobs::Mob;
 use living_horizon::memory::Memories;
-use std::cell::RefCell;
+use std::cell::{Cell,RefCell};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
@@ -150,6 +150,7 @@ struct GhostBoatSearch {points:Vec<[f64;3]>,visible:Vec<bool>,far:Vec<usize>,cur
 struct GhostVillagerSearch {points:Vec<[f64;3]>,visible:Vec<bool>,far:Vec<usize>,cursor:usize,job:Option<living_horizon::SightJob>,eye:[f64;3],started:u64}
 struct SectLook {job:living_horizon::SightJob,people:Vec<(usize,[f64;3])>,eye:[f64;3],started:u64,generation:u64}
 struct SectSearch {sites:Vec<SectSite>,visible:Vec<bool>,far:Vec<usize>,job:Option<living_horizon::SightJob>,eye:[f64;3],started:u64}
+struct StatueSearch {points:Vec<[f64;3]>,visible:Vec<bool>,far:Vec<usize>,job:Option<living_horizon::SightJob>,eye:[f64;3],started:u64,generation:u64,moving:bool}
 struct State {
     world: (std::path::PathBuf, String, i64, String),
     journal: Option<std::path::PathBuf>,
@@ -184,6 +185,9 @@ struct State {
     sect_look:Option<SectLook>,
     sect_generation:u64,
     sect_idle:u32,
+    statue:Option<living_horizon::statue::Statue>,
+    statue_search:Option<StatueSearch>,
+    statue_idle:u32,statue_generation:u64,statue_look:usize,
     ufo_idle:u32,
     ufo_random:u64,
     sky: living_horizon::birds::Sky,
@@ -215,6 +219,7 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static STATUE_NEXT_LOOK: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) fn clear() {
@@ -292,6 +297,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 ghost_villager_search:None,
                 ghost_villager_idle:0,
                 sect:None,sect_search:None,sect_look:None,sect_generation:0,sect_idle:0,
+                statue:None,statue_search:None,statue_idle:0,statue_generation:0,statue_look:2,
                 ufo_idle:0,
                 ufo_random:(seed as u64) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|t|t.as_nanos() as u64),
                 sky: living_horizon::birds::Sky::new(seed as u64),
@@ -424,6 +430,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         tick_ghost_boat(game,state,viewer);
         tick_ghost_villager(game,state,viewer);
         tick_sect(game,state,viewer);
+        tick_statue(game,state,viewer);
         for (name, player) in &mut state.online_players {
             animate_player(player);
             resolve_skin(game, name, player);
@@ -695,7 +702,7 @@ fn tick_ufo(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3,
         if f.cow_y>f.ground[1] && f.cow_visible {scene.cow.body_yaw+=2.5;scene.cow.head_yaw=scene.cow.body_yaw;scene.cow.yaw=scene.cow.body_yaw;}scene.cow.age=scene.cow.age.saturating_add(1);return;
     }
     state.ufo_idle=state.ufo_idle.saturating_add(1);
-    if state.ufo_idle<=1200 || state.sect.is_some() || state.sect_search.is_some() || state.pass.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(1)) {return;}
+    if state.ufo_idle<=1200 || state.statue.is_some() || state.statue_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || state.pass.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(1)) {return;}
     let chance=if game.dark_outside(){36000}else{108000};if ufo_random(state)%chance!=0 {return;}state.ufo_idle=0;
     let active=state.last_player_news.is_some_and(|last|state.tick.saturating_sub(last)<60);
     let shared=state.shared.iter().filter(|(id,_)|active && !live.contains(*id));
@@ -713,7 +720,7 @@ fn scene_unit(state:&mut State)->f64 {(ufo_random(state)>>11) as f64/((1u64<<53)
 fn tick_saucer_pass(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
     if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.pass=None;return;}
     let v=[viewer.x,viewer.y,viewer.z];if let Some(pass)=state.pass.as_mut() {if !pass.tick(v,1000.) {state.pass=None;}return;}
-    state.pass_idle=state.pass_idle.saturating_add(1);if state.pass_idle<=2400 || state.sect.is_some() || state.sect_search.is_some() || state.ufo.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(2)) {return;}
+    state.pass_idle=state.pass_idle.saturating_add(1);if state.pass_idle<=2400 || state.statue.is_some() || state.statue_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || state.ufo.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(2)) {return;}
     let chance=if game.dark_outside(){144000}else{432000};if ufo_random(state)%chance!=0 {return;}state.pass_idle=0;
     let look=scene_unit(state)*std::f64::consts::TAU;let ahead=200.+scene_unit(state)*200.;let side=if ufo_random(state)&1==0 {1.}else{-1.};let height=110.+scene_unit(state)*70.;
     let gaussian=(-2.*(1.-scene_unit(state)).ln()).sqrt()*(scene_unit(state)*std::f64::consts::TAU).cos();let stop=gaussian*60.;let hover=40+(ufo_random(state)%40) as u32;let turn=(if ufo_random(state)&1==0 {1.}else{-1.})*(0.4+scene_unit(state)*0.8);let up=0.08+scene_unit(state)*0.12;
@@ -900,7 +907,7 @@ fn tick_bigfoot(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::V
         if !scene_drawn(game,v,route.start){return;}let Some(figure)=living_horizon::bigfoot::Bigfoot::begin(route.start,route.direction,route.heights,route.sight,search.walk) else{return;};
         let roll=ufo_random(state) as u32;let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.bigfoot=Some(figure);return;
     }
-    state.bigfoot_idle=state.bigfoot_idle.saturating_add(1);if state.bigfoot_idle<=6000 || state.sect.is_some() || state.sect_search.is_some() || state.ufo.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.pass.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(6)) || ufo_random(state)%108000!=0 {return;}state.bigfoot_idle=0;
+    state.bigfoot_idle=state.bigfoot_idle.saturating_add(1);if state.bigfoot_idle<=6000 || state.statue.is_some() || state.statue_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || state.ufo.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.pass.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(6)) || ufo_random(state)%108000!=0 {return;}state.bigfoot_idle=0;
     let reach=(f64::from(game.terrain_distance().max(0))*16.).min(400.);if reach<=30. {return;}let walk=220+(ufo_random(state)%100) as u32;let length=f64::from(walk)*0.075;let mut routes=Vec::new();let mut far=Vec::new();
     for w in 0..64 {let angle=scene_unit(state)*std::f64::consts::TAU;let distant=w<48 && reach>80.;let (near,limit)=if distant {(80.,reach)}else{(30.,reach.min(80.))};if limit<=near {continue;}let distance=near+scene_unit(state)*(limit-near);let side=if ufo_random(state)&1==0 {1.}else{-1.};let direction=[angle.cos()*side,angle.sin()*side];let x=v[0]-angle.sin()*distance-direction[0]*8.;let z=v[2]+angle.cos()*distance-direction[1]*8.;
         let mut heights=[0.;7];let mut sight=[false;7];let mut unknown=Vec::new();let mut forest=0;let mut valid=true;
@@ -931,7 +938,7 @@ fn tick_ghost_boat(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry
         let angle=scene_unit(state)*std::f64::consts::TAU;let direction=[angle.sin(),angle.cos()];let yaw=(scene_unit(state)*360.) as f32;let turn=(0.05+scene_unit(state)*0.1) as f32*if ufo_random(state)&1==0 {1.}else{-1.};
         let Some(boat)=living_horizon::ghost_boat::GhostBoat::begin(p,direction,yaw,turn,false) else{return;};let roll=ufo_random(state) as u32;let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost_boat=Some(boat);return;
     }
-    state.ghost_boat_idle=state.ghost_boat_idle.saturating_add(1);if state.ghost_boat_idle<=6000 || state.sect.is_some() || state.sect_search.is_some() || !game.dark_outside() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(7)) || ufo_random(state)%96000!=0{return;}state.ghost_boat_idle=0;
+    state.ghost_boat_idle=state.ghost_boat_idle.saturating_add(1);if state.ghost_boat_idle<=6000 || state.statue.is_some() || state.statue_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || !game.dark_outside() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(7)) || ufo_random(state)%96000!=0{return;}state.ghost_boat_idle=0;
     let reach=(f64::from(game.terrain_distance().max(0))*16.).min(400.);if reach<=50. {return;}let mut points=Vec::new();let mut visible=Vec::new();let mut far=Vec::new();
     for _ in 0..84 {let angle=scene_unit(state)*std::f64::consts::TAU;let distance=50.+scene_unit(state)*(reach-50.);let x=(v[0]-angle.sin()*distance).floor() as i32;let z=(v[2]+angle.cos()*distance).floor() as i32;let mut center=None;let mut open=true;
         for (dx,dz) in [(0,0),(4,0),(-4,0),(0,4),(0,-4)] {let Some(y)=scene_water(game,x+dx,z+dz,v[1]) else{open=false;break;};if !scene_drawn(game,v,[f64::from(x+dx),y,f64::from(z+dz)]) {open=false;break;}if dx==0 && dz==0{center=Some(y);}}
@@ -971,7 +978,7 @@ fn tick_ghost_villager(game:&Game<'_>,state:&mut State,viewer:horizon_core::geom
         let choices:Vec<_>=search.points.iter().zip(&search.visible).filter_map(|(p,seen)|(*seen && scene_drawn(game,v,*p) && ghost_sight(game,eye,[p[0],p[1]+1.8,p[2]])).then_some(*p)).collect();if choices.is_empty(){return;}let p=choices[(ufo_random(state) as usize)%choices.len()];let yaw=(scene_unit(state)*360.) as f32;let pause=40+(ufo_random(state)%100) as u32;let phase=scene_unit(state)*std::f64::consts::TAU;
         let Some(ghost)=living_horizon::ghost_villager::GhostVillager::begin(p,yaw,pause,phase,false) else{return;};let roll=ufo_random(state) as u32;let Some(c)=state.calendar.as_mut() else{return;};if let Err(error)=c.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.ghost_villager=Some(ghost);return;
     }
-    state.ghost_villager_idle=state.ghost_villager_idle.saturating_add(1);if state.ghost_villager_idle<=6000 || state.sect.is_some() || state.sect_search.is_some() || !game.dark_outside() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(8)) || ufo_random(state)%48000!=0{return;}state.ghost_villager_idle=0;
+    state.ghost_villager_idle=state.ghost_villager_idle.saturating_add(1);if state.ghost_villager_idle<=6000 || state.statue.is_some() || state.statue_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || !game.dark_outside() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(8)) || ufo_random(state)%48000!=0{return;}state.ghost_villager_idle=0;
     let reach=(f64::from(game.terrain_distance().max(0))*16.).min(400.);if reach<=40. {return;}let villages=village_centers(game,state,v,reach);if villages.is_empty(){return;}let mut points=Vec::new();let mut visible=Vec::new();let mut far=Vec::new();
     for _ in 0..64 {let center=villages[(ufo_random(state) as usize)%villages.len()];let angle=scene_unit(state)*std::f64::consts::TAU;let offset=scene_unit(state).sqrt()*32.;let x=(center[0]+angle.cos()*offset).floor() as i32;let z=(center[2]+angle.sin()*offset).floor() as i32;let Some(y)=street_ground(game,x,z,center[1]) else{continue;};let p=[f64::from(x)+0.5,y,f64::from(z)+0.5];let dist=(p[0]-v[0]).hypot(p[2]-v[2]);if dist<40. || dist>reach || !scene_drawn(game,v,p) || !ghost_sight(game,eye,[p[0],p[1]+1.8,p[2]]){continue;}
         let loaded=game.world.is_loaded_at(x,y.floor() as i32,z);let i=points.len();points.push(p);visible.push(loaded);if !loaded {far.push(i);}
@@ -1013,9 +1020,33 @@ fn tick_sect(game:&mut Game<'_>,state:&mut State,viewer:horizon_core::geometry::
         let count=6+(ufo_random(state)%3) as usize;let start=scene_unit(state)*std::f64::consts::TAU;let mut members=Vec::with_capacity(count);for i in 0..count{let angle=start+i as f64*std::f64::consts::TAU/count as f64+(scene_unit(state)-0.5)*0.25;let x=fire[0]+angle.cos()*2.6;let z=fire[2]+angle.sin()*2.6;let ground=ghost_ground(game,x.floor() as i32,z.floor() as i32,fire[1]).unwrap_or(fire[1]);members.push(living_horizon::sect::Member{angle,ground,offset:(scene_unit(state)*40.-20.) as f32,turn_at:if i==0{0}else{10+(ufo_random(state)%30) as u32},stand_at:if i==0{0}else{4+(ufo_random(state)%30) as u32}});}
         let running=ufo_random(state)%2==0;let Some(scene)=living_horizon::sect::Sect::begin(fire,[v[0],v[2]],heights,&members,running,false) else{return;};let roll=ufo_random(state) as u32;let Some(calendar)=state.calendar.as_mut() else{return;};if let Err(error)=calendar.shown(roll){eprintln!("Living Horizon: could not save calendar history: {error}");state.calendar=None;return;}state.sect_generation=state.sect_generation.wrapping_add(1);state.sect=Some(scene);return;
     }
-    state.sect_idle=state.sect_idle.saturating_add(1);if state.sect_idle<=6000 || !game.dark_outside() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(9)) || ufo_random(state)%72000!=0{return;}state.sect_idle=0;
+    state.sect_idle=state.sect_idle.saturating_add(1);if state.sect_idle<=6000 || state.statue.is_some() || state.statue_search.is_some() || !game.dark_outside() || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(9)) || ufo_random(state)%72000!=0{return;}state.sect_idle=0;
     let sites=sect_sites(game,state,v);if sites.is_empty(){return;}let mut visible=vec![false;sites.len()];let mut far=Vec::new();for (i,site) in sites.iter().enumerate(){let p=site.fire;if !ghost_sight(game,eye,[p[0],p[1]+1.6,p[2]]){continue;}if game.world.is_loaded_at(p[0].floor() as i32,p[1].floor() as i32,p[2].floor() as i32){visible[i]=true;}else{far.push(i);}}
     let job=if far.is_empty(){None}else{let targets=far.iter().map(|&i|{let p=sites[i].fire;[p[0],p[1]+1.6,p[2]]}).collect();let start=(f64::from(game.effective_render_distance().max(0))*16.-16.).max(2.);living_horizon::distant_sight(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),eye,targets,start,1.)};state.sect_search=Some(SectSearch{sites,visible,far,job,eye,started:state.tick});
+}
+fn statue_on_screen(game:&Game<'_>,eye:[f64;3],direction:[f64;3],position:[f64;3])->bool {
+    let [w,h]=game.renderer.as_ref().map_or([16,9],|r|[r.config.width,r.config.height]);let aspect=f64::from(w)/f64::from(h.max(1));living_horizon::statue::on_screen(eye,direction,f64::from(game.yaw),[position[0],position[1]+1.7,position[2]],f64::from(game.settings.fov),aspect)
+}
+fn statue_search(game:&Game<'_>,state:&mut State,viewer:[f64;3],eye:[f64;3],direction:[f64;3],moving:bool,origin:[f64;3]) {
+    let far=(f64::from(game.terrain_distance().max(0))*16.).min(250.);if !moving && far<=60. {return;}let count=if moving {6}else{48};let mut points=Vec::new();let mut visible=Vec::new();let mut distant=Vec::new();
+    let dx=viewer[0]-origin[0];let dz=viewer[2]-origin[2];let distance=dx.hypot(dz);if moving && distance<=18. {return;}
+    for _ in 0..count {let (x,z)=if moving {let step=(6.+scene_unit(state)*6.).min(distance-18.);let aside=(scene_unit(state)+scene_unit(state)+scene_unit(state)+scene_unit(state)-2.)*3.46;((origin[0]+dx/distance*step-dz/distance*aside).floor()+0.5,(origin[2]+dz/distance*step+dx/distance*aside).floor()+0.5)}else{let a=scene_unit(state)*std::f64::consts::TAU;let d=60.+scene_unit(state)*(far-60.);((viewer[0]-a.sin()*d).floor()+0.5,(viewer[2]+a.cos()*d).floor()+0.5)};
+        let Some(y)=ghost_ground(game,x.floor() as i32,z.floor() as i32,origin[1]) else{continue;};let p=[x,y,z];if (moving && (y-origin[1]).abs()>8.) || (!moving && statue_on_screen(game,eye,direction,p)) || !scene_drawn(game,viewer,p) || !ghost_sight(game,eye,[x,y+1.7,z]){continue;}
+        let i=points.len();points.push(p);let loaded=game.world.is_loaded_at(x.floor() as i32,y.floor() as i32,z.floor() as i32);visible.push(loaded);if !loaded{distant.push(i);}
+    }
+    let job=if distant.is_empty(){None}else{let targets=distant.iter().map(|&i|{let p=points[i];[p[0],p[1]+1.7,p[2]]}).collect();let start=(f64::from(game.effective_render_distance().max(0))*16.-16.).max(2.);living_horizon::distant_sight(&game.save.root,game.dim.id(),game.remote.is_some() && game.integrated.is_none(),eye,targets,start,1.)};state.statue_search=Some(StatueSearch{points,visible,far:distant,job,eye,started:state.tick,generation:state.statue_generation,moving});
+}
+fn tick_statue(game:&Game<'_>,state:&mut State,viewer:horizon_core::geometry::Vec3) {
+    if !living_horizon::easter_eggs_enabled() || state.world.1!="minecraft:overworld" {state.statue=None;if state.statue_search.as_ref().is_some_and(|s|s.job.as_ref().is_none_or(|j|j.is_finished())){state.statue_search=None;}return;}
+    let v=[viewer.x,viewer.y,viewer.z];let Some((eye,direction))=game.aim() else{return;};
+    if let Some(mut search)=state.statue_search.take(){let ready=match search.job.take(){Some(job) if !job.is_finished()=>{search.job=Some(job);false},Some(job)=>{if let Ok(results)=job.join(){for (i,&index) in search.far.iter().enumerate(){search.visible[index]=results.get(i)==Some(&Some(true));}}true},None=>true};
+        if !ready {state.statue_search=Some(search);}else if search.generation==state.statue_generation && state.tick.saturating_sub(search.started)<=400 && (0..3).map(|i|(eye[i]-search.eye[i]).powi(2)).sum::<f64>()<=4. {let points:Vec<_>=search.points.iter().zip(&search.visible).filter_map(|(p,seen)|(*seen && scene_drawn(game,v,*p) && ghost_sight(game,eye,[p[0],p[1]+1.7,p[2]]) && (search.moving || !statue_on_screen(game,eye,direction,*p))).then_some(*p)).collect();
+            if search.moving {if let Some(statue)=state.statue.as_mut(){statue.planned(points.first().copied());}}else if !points.is_empty() && state.calendar.as_ref().is_some_and(|c|c.calendar.allows(10)){let mut choice=points[(ufo_random(state) as usize)%points.len()];for _ in 0..2{let p=points[(ufo_random(state) as usize)%points.len()];if p[1]>choice[1]{choice=p;}}if let Some(statue)=living_horizon::statue::Statue::begin(choice,v){let roll=ufo_random(state) as u32;if let Some(calendar)=state.calendar.as_mut(){if calendar.shown(roll).is_ok(){state.statue_generation=state.statue_generation.wrapping_add(1);state.statue_look=STATUE_NEXT_LOOK.with(|next|{let look=next.get();next.set((look+1)%3);look});state.statue=Some(statue);}else{state.calendar=None;}}}}
+        }else if search.moving {if let Some(statue)=state.statue.as_mut(){statue.planned(None);}}
+    }
+    let roll=ufo_random(state) as u32;let side=ufo_random(state)%2==0;
+    if let Some(statue)=state.statue.as_mut(){let p=statue.frame().position;let shown=statue_on_screen(game,eye,direction,p);let next_on=statue.next().is_some_and(|p|statue_on_screen(game,eye,direction,p));let visible=ghost_sight(game,eye,[p[0],p[1]+1.7,p[2]]);let step=statue.tick(v,scene_drawn(game,v,p),shown,visible,next_on,roll,side);if !step.active{state.statue=None;}else if step.plan{state.statue_generation=state.statue_generation.wrapping_add(1);statue_search(game,state,v,eye,direction,true,p);}return;}
+    if state.statue_search.is_some(){return;}state.statue_idle=state.statue_idle.saturating_add(1);if state.statue_idle<=6000 || state.ufo.is_some() || state.pass.is_some() || state.bigfoot.is_some() || state.forest_search.is_some() || state.ghost_boat.is_some() || state.ghost_boat_search.is_some() || state.ghost_villager.is_some() || state.ghost_villager_search.is_some() || state.sect.is_some() || state.sect_search.is_some() || !state.calendar.as_ref().is_some_and(|c|c.calendar.allows(10)) || ufo_random(state)%108000!=0{return;}state.statue_idle=0;statue_search(game,state,v,eye,direction,false,v);
 }
 fn journal_path(game: &Game<'_>, dimension: &str) -> Option<std::path::PathBuf> {
     use horizon_client::server_terrain::level_dir;
@@ -4194,6 +4225,12 @@ fn draw_sect_fire(game:&Game<'_>,scene:&living_horizon::sect::Sect,camera:glam::
     let p=glam::DVec3::from_array(scene.fire).floor()-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach {reach/p.length()}else{1.};
     let transform=glam::Mat4::from_translation((p*pull).as_vec3())*glam::Mat4::from_scale(glam::Vec3::splat(pull as f32));let start=out.len();game.block_model_vertices(id,42,transform,0xf0f0,true,out);game.lit_block_entity(start..out.len());
 }
+/// A statue uses the game's player model and its original stone skin; moves are never interpolated.
+fn statue_player(game:&Game<'_>,frame:living_horizon::statue::Frame,look:usize)->Option<Mob> {
+    let kind=game.res.player_type().clone()?;let (bow,turn,crouch)=living_horizon::statue::stance(frame.pose)?;let p=frame.position;let mut mob=Mob::new_remote(u32::MAX-16,kind,horizon_core::geometry::Vec3::new(p[0],p[1],p[2]),frame.yaw);
+    let body=frame.yaw+turn*frame.side;mob.yaw=body;mob.previous_yaw=body;mob.body_yaw=body;mob.previous_body_yaw=body;mob.head_yaw=frame.yaw;mob.previous_head_yaw=frame.yaw;mob.head_pitch=bow;mob.previous_head_pitch=bow;mob.extra.crouching=crouch;mob.age=frame.age;
+    mob.skin=Some(["living_horizon:entity/statue/stone","living_horizon:entity/statue/marble","living_horizon:entity/statue/mossy"][look%3].to_owned());mob.slim=false;Some(mob)
+}
 /// Reuse the game's animated player model and original robe skins for the gathering.
 fn sect_players(game:&Game<'_>,scene:&living_horizon::sect::Sect)->Vec<Mob> {
     let Some(kind)=game.res.player_type().clone() else{return Vec::new();};
@@ -4497,6 +4534,7 @@ pub(super) fn draw(
             mob.position=horizon_core::geometry::Vec3::new(q.x,q.y,q.z);mob.previous=mob.position;mob.extra.model_scale=pull as f32;mob
         });
         let sect_mobs=state.sect.as_ref().map(|s|sect_players(game,s)).unwrap_or_default();
+        let statue_mob=state.statue.as_ref().and_then(|s|statue_player(game,s.frame(),state.statue_look)).map(|mut mob|{let p=glam::DVec3::new(mob.position.x,mob.position.y,mob.position.z)-camera;let reach=f64::from(horizon_client::camera::depth_far(game.terrain_distance(),game.settings.cloud_range))*0.95;let pull=if p.length()>reach{reach/p.length()}else{1.};let q=camera+p*pull;mob.position=horizon_core::geometry::Vec3::new(q.x,q.y,q.z);mob.previous=mob.position;mob.extra.model_scale=pull as f32;mob});
         let players = players
             .into_iter()
             .map(|picture| (&picture.mob, picture.light));
@@ -4510,6 +4548,7 @@ pub(super) fn draw(
             .chain(state.ufo.as_ref().filter(|s|s.animation.frame().cow_visible).map(|s|(&s.cow,240)))
             .chain(herobrine_mob.as_ref().map(|mob|(mob,240)))
             .chain(sect_mobs.iter().map(|mob|(mob,240)))
+            .chain(statue_mob.as_ref().map(|mob|(mob,240)))
             .chain(players)
         {
             let start = out.len();
