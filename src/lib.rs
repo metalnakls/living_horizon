@@ -22,6 +22,7 @@ thread_local! {
     static REPORTS: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
     static SKY_BIRDS: Cell<bool> = const { Cell::new(true) };
+    static BIRD_OPTIONS: Cell<birds::Options> = Cell::new(birds::Options::default());
 }
 
 /// The game's tick bridge drains reports on the same client thread on which
@@ -39,6 +40,28 @@ pub fn sky_birds_enabled() -> bool {
     SKY_BIRDS.get()
 }
 
+pub fn bird_options() -> birds::Options {
+    BIRD_OPTIONS.get()
+}
+fn sync_settings(host: &dyn mod_api::ClientHost) {
+    if let Some(value) = host.setting_bool("sky_birds") {
+        SKY_BIRDS.set(value);
+    }
+    let mut options = BIRD_OPTIONS.get();
+    if let Some(v) = host.setting_f64("bird_density") {
+        options.density = v;
+    }
+    if let Some(v) = host.setting_f64("bird_distance") {
+        options.distance = v;
+    }
+    if let Some(v) = host.setting_f64("bird_height") {
+        options.height = v;
+    }
+    if let Some(v) = host.setting_f64("bird_size") {
+        options.size = v;
+    }
+    BIRD_OPTIONS.set(options);
+}
 #[derive(Default)]
 struct LivingHorizon;
 
@@ -49,24 +72,48 @@ impl mod_api::Hooks for LivingHorizon {
             mod_api::SettingSpec::toggle("sky_birds", "living_horizon.setting.sky_birds", true)
                 .tooltip("living_horizon.setting.sky_birds.tooltip"),
         );
+        for (key, label, min, max, default) in [
+            (
+                "bird_density",
+                "living_horizon.setting.bird_density",
+                0.,
+                500.,
+                100.,
+            ),
+            (
+                "bird_distance",
+                "living_horizon.setting.bird_distance",
+                100.,
+                3000.,
+                800.,
+            ),
+            (
+                "bird_height",
+                "living_horizon.setting.bird_height",
+                0.,
+                200.,
+                30.,
+            ),
+            ("bird_size", "living_horizon.setting.bird_size", 1., 6., 1.),
+        ] {
+            let _ = registrar.register_setting(mod_api::SettingSpec::range(
+                key, label, min, max, 1., default,
+            ));
+        }
     }
     fn setting_changed(
         &self,
         host: &mut dyn mod_api::ClientHost,
         _: &mut mod_api::SettingChangedEvent<'_>,
     ) {
-        if let Some(value) = host.setting_bool("sky_birds") {
-            SKY_BIRDS.set(value);
-        }
+        sync_settings(host);
     }
     fn client_tick_post(
         &self,
         host: &mut dyn mod_api::ClientHost,
         _: &mut mod_api::ClientTickPostEvent,
     ) {
-        if let Some(value) = host.setting_bool("sky_birds") {
-            SKY_BIRDS.set(value);
-        }
+        sync_settings(host);
         if ANNOUNCED.get() || host.local_player().is_none() {
             return;
         }

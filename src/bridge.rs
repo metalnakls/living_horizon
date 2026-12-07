@@ -138,6 +138,8 @@ pub(super) fn observe(game: &mut Game<'_>) {
         if !living_horizon::sky_birds_enabled() {
             state.sky.clear();
         } else if state.world.1 == "minecraft:overworld" {
+            let options = living_horizon::bird_options();
+            state.sky.configure(options);
             let day = game.world.day_time.rem_euclid(24000);
             let raining = game.weather_levels(1.0).0 > 0.2;
             state.sky.tick(
@@ -148,7 +150,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 f64::from(game.dim.sea_level()),
                 day < 12000,
                 raining,
-                800.0,
+                options.distance,
             );
         }
         if state.tick % 6000 == 0 {
@@ -1433,7 +1435,7 @@ fn draw_birds(
             let p = glam::DVec3::from_array(bird.previous)
                 .lerp(glam::DVec3::from_array(bird.position), alpha)
                 - camera;
-            if p.length_squared() > 800.0 * 800.0 {
+            if p.length_squared() > living_horizon::bird_options().distance.powi(2) {
                 continue;
             }
             let model = &models[usize::from(bird.species == Species::Goose)];

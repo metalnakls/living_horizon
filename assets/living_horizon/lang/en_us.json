@@ -1,4 +1,8 @@
 {
   "living_horizon.setting.sky_birds": "Sky Birds",
-  "living_horizon.setting.sky_birds.tooltip": "Show distant birds in the overworld."
+  "living_horizon.setting.sky_birds.tooltip": "Show distant birds in the overworld.",
+  "living_horizon.setting.bird_density": "Bird Density (%)",
+  "living_horizon.setting.bird_distance": "Bird Distance (blocks)",
+  "living_horizon.setting.bird_height": "Minimum Bird Height (blocks)",
+  "living_horizon.setting.bird_size": "Bird Size"
 }

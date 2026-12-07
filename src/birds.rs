@@ -61,6 +61,23 @@ impl Random {
         (-2.0 * (1.0 - self.unit()).ln()).sqrt() * (TAU * self.unit()).cos()
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub density: f64,
+    pub distance: f64,
+    pub height: f64,
+    pub size: f64,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            density: 100.,
+            distance: 800.,
+            height: 30.,
+            size: 1.,
+        }
+    }
+}
 /// A world-scoped ambience. All figures remain outside the game's entity lists.
 pub struct Sky {
     random: Random,
@@ -68,6 +85,7 @@ pub struct Sky {
     flocks: Vec<Flock>,
     viewer: [f64; 3],
     eye_height: f64,
+    options: Options,
 }
 impl Sky {
     pub fn new(seed: u64) -> Self {
@@ -79,7 +97,11 @@ impl Sky {
             flocks: Vec::new(),
             viewer: [0.0; 3],
             eye_height: 1.62,
+            options: Options::default(),
         }
+    }
+    pub fn configure(&mut self, options: Options) {
+        self.options = options;
     }
     pub fn clear(&mut self) {
         self.flocks.clear();
@@ -158,7 +180,14 @@ impl Sky {
             } else {
                 (2, 500)
             };
-            self.cooldown[i] = pace / 2 + self.random.integer(pace);
+            let density = self.options.density / 100.0;
+            let every = if density <= 0.0 {
+                pace
+            } else {
+                ((pace as f64 / density).max(40.0)) as u32
+            };
+            self.cooldown[i] = every / 2 + self.random.integer(every);
+            let limit = (limit as f64 * density).round() as usize;
             if !day
                 || raining
                 || self
@@ -185,7 +214,7 @@ impl Sky {
             let center = [
                 viewer[0] + dz * side - dx * half,
                 viewer[1].max(sea)
-                    + 30.0
+                    + self.options.height
                     + r.unit()
                         * if species == Species::Goose {
                             110.0
@@ -204,6 +233,7 @@ impl Sky {
             } else {
                 0.5 + r.unit() * 0.6
             };
+            let span = span * self.options.size;
             let mut birds = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let (back, side, rise) = if species == Species::Goose {
@@ -359,6 +389,33 @@ mod tests {
                 <= 1
         );
         assert!(sky.birds().count() > 0);
+    }
+    #[test]
+    fn density_zero_prevents_new_flocks() {
+        let mut sky = Sky::new(1);
+        sky.configure(Options {
+            density: 0.,
+            ..Options::default()
+        });
+        for _ in 0..4000 {
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 800.);
+        }
+        assert_eq!(sky.birds().count(), 0);
+    }
+    #[test]
+    fn height_and_size_apply_to_new_flocks() {
+        let mut sky = Sky::new(1);
+        sky.configure(Options {
+            height: 200.,
+            size: 6.,
+            ..Options::default()
+        });
+        while sky.flocks.is_empty() {
+            sky.tick([0., 80., 0.], 1.62, 63., true, false, 800.);
+        }
+        let flock = &sky.flocks[0];
+        assert!(flock.center[1] >= 280.);
+        assert!(flock.birds.iter().all(|b| b.span >= 2.7));
     }
     #[test]
     fn clearance_respects_body_and_eye_height() {

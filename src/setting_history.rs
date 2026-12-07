@@ -1,12 +1,42 @@
 //! Preserve setting values before the game's current-value store changes.
 use std::{fs, io, path::Path};
-pub fn protect(current: &Path, history: &Path, next: &str) -> io::Result<()> {
-    if !matches!(next, "true" | "false") {
+pub fn default_for(key: &str) -> Option<&'static str> {
+    match key {
+        "sky_birds" => Some("true"),
+        "bird_density" => Some("100"),
+        "bird_distance" => Some("800"),
+        "bird_height" => Some("30"),
+        "bird_size" => Some("1"),
+        _ => None,
+    }
+}
+fn valid(key: &str, value: &str) -> bool {
+    match key {
+        "sky_birds" => matches!(value, "true" | "false"),
+        "bird_density" | "bird_distance" | "bird_height" | "bird_size" => {
+            let Ok(n) = value.parse::<f64>() else {
+                return false;
+            };
+            let (min, max) = match key {
+                "bird_density" => (0., 500.),
+                "bird_distance" => (100., 3000.),
+                "bird_height" => (0., 200.),
+                _ => (1., 6.),
+            };
+            n.is_finite() && n.fract() == 0.0 && (min..=max).contains(&n)
+        }
+        _ => false,
+    }
+}
+pub fn protect(current: &Path, history: &Path, key: &str, next: &str) -> io::Result<()> {
+    if !valid(key, next) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid setting",
         ));
     }
+    let default = default_for(key)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown setting"))?;
     let previous = match fs::symlink_metadata(current) {
         Ok(m) if m.is_file() && m.len() <= 1024 => fs::read_to_string(current)?,
         Ok(_) => {
@@ -15,7 +45,7 @@ pub fn protect(current: &Path, history: &Path, next: &str) -> io::Result<()> {
                 "unsafe setting file",
             ));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "true".to_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => default.to_owned(),
         Err(e) => return Err(e),
     };
     crate::journal::append(history, previous.as_bytes())?;
@@ -51,19 +81,29 @@ pub fn verify(current: &Path, history: &Path, expected: &str) -> io::Result<()> 
 mod tests {
     use super::*;
     #[test]
+    fn ranges_have_original_defaults_and_reject_invalid_values() {
+        assert_eq!(default_for("bird_density"), Some("100"));
+        assert_eq!(default_for("bird_distance"), Some("800"));
+        assert_eq!(default_for("bird_height"), Some("30"));
+        assert_eq!(default_for("bird_size"), Some("1"));
+        assert!(valid("bird_density", "0") && valid("bird_density", "500"));
+        assert!(valid("bird_distance", "3000") && !valid("bird_distance", "99"));
+        assert!(!valid("bird_size", "NaN") && !valid("bird_size", "2.5") && !valid("../x", "1"));
+    }
+    #[test]
     fn preserves_previous_and_next_and_refuses_damage() {
         let dir = std::env::temp_dir().join(format!("living-setting-test-{}", std::process::id()));
         let _ = fs::create_dir(&dir);
         let current = dir.join("current");
         let history = dir.join("history");
-        protect(&current, &history, "false").unwrap();
+        protect(&current, &history, "sky_birds", "false").unwrap();
         let r = crate::journal::read(&history).unwrap();
         assert_eq!(r.previous.as_deref(), Some(&b"true"[..]));
         assert_eq!(r.current.as_deref(), Some(&b"false"[..]));
         fs::write(&current, "false").unwrap();
         verify(&current, &history, "false").unwrap();
         assert!(verify(&current, &history, "true").is_err());
-        protect(&current, &history, "true").unwrap();
+        protect(&current, &history, "sky_birds", "true").unwrap();
         let r = crate::journal::read(&history).unwrap();
         assert_eq!(r.previous.as_deref(), Some(&b"false"[..]));
         assert_eq!(r.current.as_deref(), Some(&b"true"[..]));
@@ -74,7 +114,7 @@ mod tests {
             .unwrap()
             .write_all(b"bad")
             .unwrap();
-        assert!(protect(&current, &history, "false").is_err());
+        assert!(protect(&current, &history, "sky_birds", "false").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }
