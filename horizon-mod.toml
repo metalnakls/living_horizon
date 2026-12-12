@@ -61,7 +61,7 @@ helper = "src/mixins/close.rs"
 [[native.mixin]]
 id = "settings_history"
 kind = "OVERWRITE"
-fingerprint = "7acb1af6454797294f1e54cda43bdebace2aa101bccbaa40bef3a818e9ef3f3b"
+fingerprint = "9ff48637c33b0d88cd43d75a455f640a9501a8c339aa9334a4bf2e699cf01464"
 target = "horizon_client::game::native_hooks::base::Game<'_>::store_setting"
 helper = "src/mixins/settings_history.rs"
 bindings = [
