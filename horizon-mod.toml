@@ -35,7 +35,7 @@ bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
 id = "draw"
 kind = "BEFORE_CALL"
 target = "horizon_client::game::Game<'_>::entity_geometry"
-selector = "self.mob_geometry"
+selector = "self.joined_geometry"
 ordinal = 0
 require = 1
 helper = "src/mixins/draw.rs"
