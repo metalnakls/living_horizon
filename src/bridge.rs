@@ -2470,7 +2470,7 @@ fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
         let mut downloads = game.skin_downloads.borrow_mut();
         horizon_client::skins::lookup(textures, true, |kind, url| downloads.state(kind, url))
     };
-    let Some(skin) = skin else { return };
+    let Some(Some(skin)) = skin else { return };
     let uuid = horizon_protocol::crypto::offline_uuid(name);
     let (ready, slim) = game.drawn_skin(uuid, (skin.clone(), textures.slim));
     if ready == skin {
