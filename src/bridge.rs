@@ -103,6 +103,7 @@ struct Guard {
 
 #[derive(Clone)]
 struct SeenPlayer {
+    hidden_model_parts: u8,
     record: living_horizon::protocol::Player,
     skin: Option<String>,
     slim: bool,
@@ -1565,6 +1566,7 @@ fn observe_player_presence(game: &Game<'_>, state: &mut State) {
             Some((
                 name.to_owned(),
                 SeenPlayer {
+                    hidden_model_parts: mob.extra.hidden_model_parts,
                     record,
                     skin: mob.skin.clone(),
                     slim: mob.slim,
@@ -1615,6 +1617,7 @@ fn observe_player_presence(game: &Game<'_>, state: &mut State) {
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case(&seen.record.name))
         {
+            picture.mob.extra.hidden_model_parts = seen.hidden_model_parts;
             picture.mob.skin = seen.skin;
             picture.mob.slim = seen.slim;
             picture.mob.cape = seen.cape;
@@ -2421,11 +2424,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                     picture.mob.extra.set_slot_stack(slot, item);
                 }
             }
-            if look.textures.is_none() {
-                picture.mob.skin = None;
-                picture.mob.slim = false;
-                picture.mob.cape = None;
-            }
+            // A gear-only update does not invalidate the observed player texture.
             picture.textures = look.textures.as_ref().map(|value| {
                 let signature = if look.signature.is_some() {
                     horizon_client::skins::Signature::Signed
@@ -2446,6 +2445,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
             .iter()
             .find(|m| game.remote_player_name(m.id) == Some(player.name.as_str()))
         {
+            picture.mob.extra.hidden_model_parts = live.extra.hidden_model_parts;
             if let Some(skin) = &live.skin {
                 picture.mob.skin = Some(skin.clone());
                 picture.mob.slim = live.slim;
