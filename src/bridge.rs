@@ -2510,6 +2510,25 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
 
 // Use the game's existing domain-checked skin downloader and atlas lifecycle.
 fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
+    // Match the live wearer even when this client has only seen the far model.
+    // Only the high bit controls armor. Leave the seven skin-layer flags alone.
+    if let Some((id, slim, hidden)) = game.remote.as_ref().and_then(|remote| {
+        crate::game::remote::living_horizon_profiles::appearance(remote, name)
+    }) {
+        if let Some(hidden) = hidden {
+            let parts = &mut player.mob.extra.hidden_model_parts;
+            *parts = (*parts & 0x7f) | (u8::from(hidden) << 7);
+        }
+        if let Some(slim) = slim {
+            let (skin, slim) = game.drawn_skin(id, (format!("skins/peer_{id:032x}"), slim));
+            player.mob.skin = Some(skin);
+            player.mob.slim = slim;
+            return;
+        }
+    } else if player.mob.skin.as_deref().is_some_and(|s| s.starts_with("skins/peer_")) {
+        // An offline memory keeps the appearance it actually saw until it expires.
+        return;
+    }
     let Some(textures) = player.textures.as_ref() else {
         return;
     };
