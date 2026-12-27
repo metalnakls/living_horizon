@@ -222,6 +222,7 @@ struct State {
     boat_memories: Memories<[i32; 4], BoatPicture>,
     shared_boats: HashMap<[i32; 4], BoatPicture>,
     shared: HashMap<[i32; 4], Picture>,
+    departed: HashMap<[i32; 4], u64>,
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
     offline_book: living_horizon::offline_store::Book,
@@ -248,6 +249,41 @@ pub(super) fn clear() {
         }
     });
     living_horizon::clear_reports();
+}
+
+impl State {
+    fn forget_mob(&mut self, id: &[i32; 4]) {
+        self.memories.forget(id);
+        self.shared.remove(id);
+        self.path_retry.remove(id);
+        // The next mob report can already be in flight when the mob dies.
+        self.departed.insert(*id, self.tick);
+    }
+}
+
+fn observable(game: &Game<'_>, p: horizon_core::geometry::Vec3) -> bool {
+    game.player.as_ref().is_some_and(|viewer| {
+        (p.x - viewer.position.x).powi(2) + (p.z - viewer.position.z).powi(2) < 48.0 * 48.0
+            && game.world.is_loaded_at(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+    })
+}
+
+// A death and removal can arrive between two client ticks. Inspect the mob
+// before Horizon drops its UUID. Losing tracking at a distance is not a death.
+pub(super) fn removing(game: &Game<'_>, ids: &[i32]) {
+    STATE.with_borrow_mut(|state| {
+        let Some(state) = state else { return };
+        for &id in ids {
+            let id = id as u32;
+            if let Some(mob) = game.mob_by_id(id)
+                && &*mob.kind.id != "minecraft:player"
+                && (!mob.alive() || observable(game, mob.position))
+                && let Some(uuid) = game.persist.uuids.get(&id)
+            {
+                state.forget_mob(uuid);
+            }
+        }
+    });
 }
 
 pub(super) fn observe(game: &mut Game<'_>) {
@@ -338,6 +374,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 boat_memories: Memories::new(2048),
                 shared_boats: HashMap::new(),
                 shared: HashMap::new(),
+                departed: HashMap::new(),
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
                 offline_book: Default::default(),
@@ -357,6 +394,23 @@ pub(super) fn observe(game: &mut Game<'_>) {
         }
         let state = state.as_mut().unwrap();
         update_shared(game, state);
+        // Invalidate both sources before animating copies or writing the journal.
+        // The once-per-second snapshot below can miss an entire death animation.
+        let mut live = HashSet::with_capacity(game.mobs.len());
+        for mob in &game.mobs {
+            let Some(id) = game.persist.uuids.get(&mob.id) else {
+                continue;
+            };
+            live.insert(*id);
+            if &*mob.kind.id == "minecraft:player" {
+                continue;
+            }
+            if !mob.alive() || mob.is_invisible() {
+                state.forget_mob(id);
+            } else {
+                state.departed.remove(id);
+            }
+        }
         observe_player_presence(game, state);
         if !living_horizon::offline_players_enabled() {
             state.offline_players.clear();
@@ -433,11 +487,6 @@ pub(super) fn observe(game: &mut Game<'_>) {
         if state.tick % 6000 == 0 {
             persist(state, false);
         }
-        let live: HashSet<_> = game
-            .mobs
-            .iter()
-            .filter_map(|mob| game.persist.uuids.get(&mob.id).copied())
-            .collect();
         tick_sea(game,state,viewer);
         tick_lost_pet(game,state,viewer);
         tick_herd(game,state,viewer,&live);
@@ -587,13 +636,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
         if state.tick != 1 && state.tick % 20 != 0 {
             return;
         }
-        for mob in &game.mobs {
-            if (mob.health <= 0.0 || mob.is_invisible())
-                && let Some(id) = game.persist.uuids.get(&mob.id)
-            {
-                state.memories.forget(id);
-            }
-        }
+        // Bound these even when there is no position feed. Two publication
+        // periods leave room for a delayed batch on a busy server.
+        state.departed.retain(|_, seen| state.tick.saturating_sub(*seen) < 200);
         state.path_retry.retain(|_, until| *until > state.tick);
         let mut budget = 2;
         let seen_at_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d|u64::try_from(d.as_millis()).ok()).unwrap_or(0);
@@ -670,15 +715,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
             })
             .collect();
         state.memories.update(state.tick, observations, |picture| {
-            let p = picture.mob.position;
-            let dx = p.x - viewer.x;
-            let dz = p.z - viewer.z;
-            dx * dx + dz * dz < 48.0 * 48.0
-                && game.world.is_loaded_at(
-                    p.x.floor() as i32,
-                    p.y.floor() as i32,
-                    p.z.floor() as i32,
-                )
+            observable(game, picture.mob.position)
         });
         let boats = game.boats.iter().filter_map(|boat| {
             let id = *game.persist.uuids.get(&boat.id)?;
@@ -2051,8 +2088,9 @@ fn uuid_words(id: u128) -> [i32; 4] {
 
 fn update_shared(game: &Game<'_>, state: &mut State) {
     let mut path_budget = 2;
+    let mut received_mobs = false;
     for report in living_horizon::take_reports() {
-        let report = match report {
+        let mut report = match report {
             living_horizon::Report::Mobs(report) => report,
             living_horizon::Report::Players(report) => {
                 update_players(game, state, report);
@@ -2061,6 +2099,12 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
         };
         if report.dimension != state.world.1 {
             continue;
+        }
+        // Ignore the stale report before it can recreate a standing figure.
+        // Player updates and reports for other dimensions do not advance this.
+        received_mobs = true;
+        if !state.departed.is_empty() {
+            report.mobs.retain(|entry| !state.departed.contains_key(&uuid_words(entry.id)));
         }
         // A report only asserts absence inside its advertised coverage circle.
         let ids: HashSet<_> = report.mobs.iter().map(|mob| uuid_words(mob.id)).collect();
@@ -2225,6 +2269,9 @@ fn update_shared(game: &Game<'_>, state: &mut State) {
                 state.shared.extend(entries.into_iter().take(2048));
             }
         }
+    }
+    if received_mobs {
+        state.departed.clear();
     }
 }
 

@@ -32,6 +32,16 @@ helper = "src/mixins/tick.rs"
 bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
 
 [[native.mixin]]
+id = "remove_mobs"
+kind = "HEAD"
+target = "horizon_client::game::remote::Game<'_>::apply_packet"
+helper = "src/mixins/remove_mobs.rs"
+bindings = [
+    { name = "game", ty = "&crate::game::Game<'_>", value = "&*self" },
+    { name = "packet", ty = "&horizon_protocol::packets::play::Clientbound", value = "&packet" },
+]
+
+[[native.mixin]]
 id = "draw"
 kind = "BEFORE_CALL"
 target = "horizon_client::game::Game<'_>::entity_geometry"
