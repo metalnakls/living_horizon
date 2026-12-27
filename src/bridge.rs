@@ -4866,7 +4866,7 @@ pub(super) fn draw(
                 &armor,
                 out,
             );
-            game.mob_block_geometry(mob, camera, alpha, light, None, out);
+            game.mob_block_geometry(mob, camera, alpha, light, true, None, out);
             if &*mob.kind.id == "minecraft:player" {
                 let chest = mob.extra.slot_id(horizon_items::equipment::CHEST);
                 game.player_cape_geometry(mob, chest, camera, alpha as f32, light, out);
