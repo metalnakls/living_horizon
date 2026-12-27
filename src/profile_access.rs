@@ -23,8 +23,20 @@ pub(crate) fn appearance(
     let (&id, _) = remote
         .tab_players
         .iter()
-        .find(|(_, player)| player.name.eq_ignore_ascii_case(name))?;
+        .find(|(id, player)| player.name.eq_ignore_ascii_case(name)
+            && (remote.peer_skins.contains_key(*id) || remote.peer_armor.contains_key(*id)))?;
     let slim = remote.peer_skins.get(&id).map(|(_, slim)| *slim);
     let hidden = remote.peer_armor.get(&id).copied();
     Some((id, slim, hidden))
+}
+
+/// Only a registered relay supplies these UUIDs. Ignore offline tab entries,
+/// unconfirmed player names, local skins and server-generated test players.
+pub(crate) fn remember(remote: &super::Remote, cache: &mut living_horizon::appearances::Cache) {
+    for (&id, &hidden) in &remote.peer_armor {
+        if id == remote.profile { continue; }
+        let Some(peer) = remote.tab_players.get(&id) else { continue };
+        let skin = remote.peer_skins.get(&id).map(|(pixels, slim)| (pixels.as_slice(), *slim));
+        cache.remember(&peer.name, id, skin, hidden);
+    }
 }

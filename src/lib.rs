@@ -34,6 +34,7 @@ pub mod journal;
 pub mod memory;
 pub mod motion;
 pub mod offline_store;
+pub mod appearances;
 pub mod pages;
 pub mod paths;
 pub mod player_motion;

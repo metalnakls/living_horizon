@@ -44,6 +44,7 @@ enum MountKind {
 
 #[derive(Clone)]
 struct FarPlayer {
+    remembered: bool,
     mob: Mob,
     light: u32,
     motion: living_horizon::player_motion::Motion,
@@ -226,6 +227,7 @@ struct State {
     online_players: HashMap<String, FarPlayer>,
     offline_players: HashMap<String, FarPlayer>,
     offline_book: living_horizon::offline_store::Book,
+    appearances: living_horizon::appearances::Cache,
     presence: living_horizon::presence::Presence<SeenPlayer>,
     offline_journal: Option<std::path::PathBuf>,
     offline_blocked: bool,
@@ -378,6 +380,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 online_players: HashMap::new(),
                 offline_players: HashMap::new(),
                 offline_book: Default::default(),
+                appearances: Default::default(),
                 presence: Default::default(),
                 offline_journal: journal_path(game, "livinghorizon:players").map(|p| p.with_file_name("players.lhjournal")),
                 offline_blocked: false,
@@ -389,6 +392,9 @@ pub(super) fn observe(game: &mut Game<'_>) {
                 survey_job: None,
             };
             restore(game, &mut fresh);
+            if game.on("mcui") && game.integrated.is_none() && living_horizon::offline_players_enabled() {
+                fresh.appearances = living_horizon::appearances::Cache::open(fresh.offline_journal.as_deref());
+            }
             restore_offline(game, &mut fresh);
             *state = Some(fresh);
         }
@@ -410,6 +416,10 @@ pub(super) fn observe(game: &mut Game<'_>) {
             } else {
                 state.departed.remove(id);
             }
+        }
+        if living_horizon::offline_players_enabled() && game.on("mcui")
+            && let Some(remote) = game.remote.as_ref() {
+            crate::game::remote::living_horizon_profiles::remember(remote, &mut state.appearances);
         }
         observe_player_presence(game, state);
         if !living_horizon::offline_players_enabled() {
@@ -517,7 +527,7 @@ pub(super) fn observe(game: &mut Game<'_>) {
         tick_lanterns(game,state,viewer);
         for (name, player) in &mut state.online_players {
             animate_player(player);
-            resolve_skin(game, name, player);
+            resolve_skin(game, name, player, None);
         }
         let mut resting_budget = 2;
         // Rotate a bounded number of sight checks through the entire offline crowd.
@@ -620,7 +630,15 @@ pub(super) fn observe(game: &mut Game<'_>) {
                     for _ in 0..2 { env_effects.push(([p[0]+(sample()-0.5)*0.6,p[1]+sample()*1.8,p[2]+(sample()-0.5)*0.6],swirl.rgba())); }
                 }
             }
-            resolve_skin(game, name, player);
+            let saved = if player.remembered && game.on("mcui") {
+                state.appearances.get(name)
+            } else { None };
+            resolve_skin(game, name, player, saved);
+            if state.tick % 20 == 0 && std::env::var_os("MCR_VERIFY_GAMEPLAY").is_some() {
+                let step = (position[0]-player.motion.position[0]).hypot(position[2]-player.motion.position[2]);
+                eprintln!("Living Horizon: offline cached={} applied={} step={step:.3}",
+                    saved.is_some(), saved.is_some_and(|a| player.mob.skin.as_ref() == Some(&a.location)));
+            }
         }
         for (at,color) in env_effects { game.particles.add(&horizon_client::particles::ParticleOptions::colored(horizon_client::particles::ParticleType::EntityEffect,color),at,[0.;3]); }
         for effect in fish_effects {
@@ -1737,6 +1755,7 @@ fn append_offline(path: &std::path::Path, data: &[u8]) -> std::io::Result<bool> 
 }
 
 fn persist_offline(state: &mut State, wait: bool) {
+    state.appearances.save(wait);
     if let Some(job) = state.offline_save_job.take() {
         if !wait && !job.is_finished() {
             state.offline_save_job = Some(job);
@@ -2360,6 +2379,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 player.gliding,
             );
             FarPlayer {
+                remembered: false,
                 mob,
                 light: 240,
                 motion,
@@ -2377,6 +2397,7 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
                 flight: None,
             }
         });
+        picture.remembered = offline && !player.test;
         picture.reported_riding = player.riding;
         let changed = if offline {
             match &mut picture.resting {
@@ -2509,7 +2530,8 @@ fn update_players(game: &Game<'_>, state: &mut State, report: living_horizon::pr
 }
 
 // Use the game's existing domain-checked skin downloader and atlas lifecycle.
-fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
+fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer,
+    saved: Option<&living_horizon::appearances::Appearance>) {
     // Match the live wearer even when this client has only seen the far model.
     // Only the high bit controls armor. Leave the seven skin-layer flags alone.
     if let Some((id, slim, hidden)) = game.remote.as_ref().and_then(|remote| {
@@ -2525,9 +2547,26 @@ fn resolve_skin(game: &mut Game<'_>, name: &str, player: &mut FarPlayer) {
             player.mob.slim = slim;
             return;
         }
-    } else if player.mob.skin.as_deref().is_some_and(|s| s.starts_with("skins/peer_")) {
-        // An offline memory keeps the appearance it actually saw until it expires.
+    } else if let Some(saved) = saved {
+        let parts = &mut player.mob.extra.hidden_model_parts;
+        *parts = (*parts & 0x7f) | (u8::from(saved.hidden) << 7);
+        if let Some(pixels) = &saved.pixels {
+            if !game.gui.atlas.sprites.contains_key(&saved.location) {
+                game.store_skin(saved.location.clone(), pixels.to_vec());
+            }
+            if player.mob.skin.as_ref() != Some(&saved.location) {
+                player.mob.skin = Some(saved.location.clone());
+            }
+            player.mob.slim = saved.slim;
+            return;
+        }
+    } else if player.remembered && player.mob.skin.as_deref().is_some_and(|s| s.starts_with("skins/peer_")) {
         return;
+    }
+    // Returning to the profile skin must also clear the previous custom image.
+    if player.mob.skin.as_deref().is_some_and(|s| s.starts_with("skins/peer_")) {
+        player.mob.skin = None;
+        player.mob.slim = false;
     }
     let Some(textures) = player.textures.as_ref() else {
         return;
